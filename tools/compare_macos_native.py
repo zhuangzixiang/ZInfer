@@ -1,4 +1,4 @@
-"""MPS vs tiled Metal, plus recommended CPU policies. Run after profile_macos_chain.sh."""
+"""Native convolution, adjacent graph fusion and CPU tiling; interleaved acceptance."""
 import csv
 import hashlib
 import json
@@ -31,13 +31,14 @@ iterations = max(300, int(os.environ.get("NATIVE_TEST_ITERATIONS", "1000")))
 library = run / "unifp/libznn.dylib"
 assert library.read_bytes() == (run / "znn/libznn.dylib").read_bytes(), "Run profile_macos_chain.sh first"
 (out / "配置.json").write_text(json.dumps(dict(inputs=inputs, iterations=iterations,
+    planned_interleaved_rounds=max(2, int(os.environ.get("NATIVE_TEST_ROUNDS", "3"))),
     library_sha256=hashlib.sha256(library.read_bytes()).hexdigest()), indent=2))
-modes = [("mps_gemm", "metal", {"ZNN_METAL_MPS": "1"}),
-         ("shape_auto", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_CONV": "auto"}),
-         ("hybrid", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_CONV": "hybrid"}),
-         ("hybrid_narrow", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_CONV": "hybrid_narrow"}),
-         ("hybrid_narrow_fused", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_CONV": "hybrid_narrow", "ZNN_METAL_FUSION": "1"}),
-         ("cpu_recommended", "cpu", {"UNIFP_PREPARE_CONV": "1"})]
+modes = [("hybrid_narrow", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_CONV": "hybrid_narrow"}),
+         ("graph_conv", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_GRAPH": "conv"}),
+         ("graph_chain", "metal", {"ZNN_METAL_MPS": "1", "ZNN_METAL_GRAPH": "chain"}),
+         ("cpu_recommended", "cpu", {"UNIFP_PREPARE_CONV": "1"}),
+         ("cpu_depthwise_tile", "cpu", {"UNIFP_PREPARE_CONV": "1", "ZNN_CPU_DEPTHWISE_TILE": "1"})]
+rounds = max(2, int(os.environ.get("NATIVE_TEST_ROUNDS", "3")))
 rows = []
 stage = "initialization"
 
@@ -55,7 +56,10 @@ try:
         current = dict(env, OMP_NUM_THREADS="8", **settings)
         stage = f"framework tests: {name}"
         log = out / f"tests_{name}.log"
-        execute([str(run / "znn/ztestkit/ztestkit")], current, log)
+        test_current = dict(current)
+        if name == "cpu_depthwise_tile":
+            test_current["ZNN_CPU_DEPTHWISE_NATIVE"] = "1"  # exercise small boundary cases too
+        execute([str(run / "znn/ztestkit/ztestkit")], test_current, log)
         assert "ZTESTKIT ALL GREEN" in log.read_text()
         if backend == "metal":
             assert "dev=2" in log.read_text(), "Metal tests did not run"
@@ -78,18 +82,18 @@ try:
             assert json.loads((directory / "parity.json").read_text())["passed"]
             metrics = dict(re.findall(r"\b(call_mean_ms|call_p99_ms|call_max_ms)=([\d.]+)",
                 (directory / "benchmark.log").read_text()))
-            rows.append(dict(size=size, mode=name, **metrics))
+            rows.append(dict(size=size, mode=name, repeat=0, **metrics))
             command[4] = "3"
             stage = f"diagnostic: {size}/{name}"
             diagnostic = dict(current, ZNN_PROFILE_FILE=str(directory / "operators.csv"))
             if backend == "metal":
                 diagnostic["ZNN_METAL_PROFILE"] = str(directory / "kernels.csv")
             execute(command, diagnostic, directory / "diagnostic.log")
-            if name.startswith("mps"):
-                assert "mps_gemm" in (directory / "kernels.csv").read_text(), "MPS path not executed"
-            if name == "shape_auto":
-                kernels=(directory / "kernels.csv").read_text()
-                assert "conv_columns" in kernels and "convtile_narrow" in kernels, "Shape routing not exercised"
+            if name.startswith("graph"):
+                kernels = (directory / "kernels.csv").read_text()
+                assert "mpsgraph_conv" in kernels, "Native graph convolution not exercised"
+                if name == "graph_chain":
+                    assert "mpsgraph_conv_norm" in kernels, "Adjacent graph normalization not exercised"
             if name.startswith("hybrid"):
                 assert "conv_simd" in (directory / "kernels.csv").read_text(), "SIMD convolution path not executed"
             if name.startswith("hybrid"):
@@ -104,8 +108,34 @@ try:
                     assert "conv_simd_narrow" in kernels, "Narrow SIMD path not exercised"
                 else:
                     assert "convtile_narrow" in kernels, "Baseline narrow tile not exercised"
-            if name.endswith("_fused"):
-                assert "conv2d_epilogue" in (directory / "operators.csv.events.csv").read_text(), "Fused inference path not executed"
+    # Rotate and reverse candidate order; keep each round in a separate directory.
+    # Round zero above is a correctness screen, not an interleaved performance verdict.
+    for repeat in range(1, rounds + 1):
+        order = modes[repeat % len(modes):] + modes[:repeat % len(modes)]
+        if repeat % 2 == 0:
+            order = list(reversed(order))
+        for size in (640, 320):
+            for name, backend, settings in order:
+                directory = out / "交错复测" / str(repeat) / str(size) / name
+                directory.mkdir(parents=True)
+                current = dict(env, OMP_NUM_THREADS="8" if size == 640 else "4",
+                    ZNN_CPU_GRAIN="32768" if size == 640 else "0", **settings)
+                command = [str(run / "unifp/unifp_bench"), weights, backend, str(size),
+                    str(iterations), rgb, str(inputs["width"]), str(inputs["height"]),
+                    str(inputs["stride"]), "FP32"]
+                stage = f"interleaved round {repeat}: {size}/{name}"
+                execute(command, dict(current, UNIFP_BENCH_FRAMES_CSV=str(directory / "frames.csv")),
+                    directory / "benchmark.log")
+                metrics = dict(re.findall(r"\b(call_mean_ms|call_p99_ms|call_max_ms)=([\d.]+)",
+                    (directory / "benchmark.log").read_text()))
+                rows.append(dict(size=size, mode=name, repeat=repeat, **metrics))
+                with (directory / "frames.csv").open() as f:
+                    frames = list(csv.DictReader(f))
+                assert len(frames) == iterations, "Missing per-frame timings"
+                worst = sorted(frames, key=lambda r: -float(r["call_ms"]))[:20]
+                with (directory / "最长帧阶段.csv").open("w", encoding="utf-8-sig", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=worst[0].keys())
+                    writer.writeheader();writer.writerows(worst)
     with (out / "性能对比.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0].keys())
         writer.writeheader()

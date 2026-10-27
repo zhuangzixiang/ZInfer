@@ -158,6 +158,33 @@ ZTK_CASE(convolution_tile_boundaries, false) {
 }
 
 // Spatial extent deliberately crosses hybrid routing threshold and tile tails.
+ZTK_CASE(convolution_norm_chain_lifetime, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    for(int C:{7,16})for(int groups:{1,2})for(bool silu:{false,true}) {
+        auto x=Tensor::randn({2,6,13,19},1921),w=Tensor::randn({C*groups,6/groups,3,3},1922);
+        Conv2dOptions o;o.groups=groups;o.pad={2,2};o.dilation={2,2};
+        LayerParam p;p.normalized_dim=C*groups;p.norm_dim=1;p.eps=1e-3;
+        std::unique_ptr<Layer,decltype(&Layer::destroy)> ln(Layer::create(LayerType::LayerNorm,p),Layer::destroy);
+        auto raw=Tensor::conv2d(x,w,o);
+        auto ref=silu?ln->forward_silu(raw):ln->forward(raw);
+        auto xd=on(ztk_dev,x),wd=on(ztk_dev,w);
+        // Warm parameter migration before testing the adjacent device-only chain.
+        auto warm=on(ztk_dev,raw);auto ignored=ln->forward(warm);
+        auto actualRaw=Tensor::conv2d(xd,wd,o);
+        auto actual=silu?ln->forward_silu(actualRaw):ln->forward(actualRaw);
+        check(max_diff(ref,back(actual))<3e-4,"conv norm chain parity");
+        check(max_diff(raw,back(actualRaw))<3e-4,"fused chain preserves observable intermediate");
+        auto standalone=Tensor::conv2d(xd,wd,o);
+        check(max_diff(raw,back(standalone))<3e-4,"pending convolution drains on readback");
+        auto first=Tensor::conv2d(xd,wd,o);
+        auto second=Tensor::conv2d(xd,wd,o);
+        check(max_diff(back(first),back(second))<3e-4,"consecutive convolutions preserve order");
+        auto view=second.slice(3,1,3).clone();
+        check(max_diff(back(view),raw.slice(3,1,3).clone())<3e-4,"graph result views preserve layout");
+    }
+}
+
 ZTK_CASE(convolution_hybrid_boundaries, false) {
     for(int channels : {8,16,32,64}) for(int groups : {1,2}) for(int stride : {1,2}) {
         auto x=Tensor::randn({2,6,37,39},921);

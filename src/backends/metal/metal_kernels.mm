@@ -1490,6 +1490,9 @@ static void layer_norm_impl(Span<const Tensor*> in, Span<Tensor*> out,
     const Tensor& x = xc;
     const int64_t rank = x.dim_count();
     const int64_t dim = o->dim < 0 ? rank - 1 : o->dim;
+    if(!Runtime::grad_enabled() && rank==4 && dim==1 && in[1]->is_contiguous() && in[2]->is_contiguous()
+        && device::graph_norm(mbuf(x),mbuf(*in[1]),mbuf(*in[2]),mbuf(*out[0]),
+            int(x.size(0)),int(x.size(1)),int(x.size(2)),int(x.size(3)),float(o->eps),silu))return;
     if (dim == rank - 1) {
         const int64_t d = x.size(-1);
         const int64_t rows = x.numel() / d;
@@ -1643,6 +1646,15 @@ void conv2d_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
     if(!out[0]->numel())return;
+    const char* graphMode=std::getenv("ZNN_METAL_GRAPH");
+    if(graphMode && std::strcmp(graphMode,"0")!=0 && !Runtime::grad_enabled()
+        && x.is_contiguous() && w.is_contiguous()) {
+        const auto p=conv_pcm(x,w,*out[0],*o);
+        const device::GraphConvShape shape{p.n,p.c,p.h,p.w,p.o,p.kh,p.kw,p.ho,p.wo,
+            p.sh,p.sw,p.ph,p.pw,p.dh,p.dwd,p.g};
+        device::graph_conv(mbuf(x),mbuf(w),mbuf(*out[0]),shape,std::strcmp(graphMode,"chain")==0);
+        return;
+    }
     const ConvRoute route=conv_route(x,w,*out[0],*o);
     if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow){simd_conv(in,out,*o,false,false,route==ConvRoute::SimdNarrow);return;}
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1

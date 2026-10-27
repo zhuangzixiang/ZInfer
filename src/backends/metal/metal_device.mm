@@ -13,7 +13,9 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <array>
+#include <memory>
 #include <list>
 #include <cstring>
 #include <stdexcept>
@@ -34,7 +36,7 @@ namespace {
 struct MtlState {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLCommandBuffer> pending = nil;
+    MPSCommandBuffer* pending = nil;
     unsigned encoded = 0;
     uint64_t completed = 0;
     size_t cached = 0, allocations = 0, reuses = 0;
@@ -54,6 +56,7 @@ size_t pool_budget() {
     return bytes;
 }
 void flush_pending() {
+    device::drain_graph_conv();
     @autoreleasepool {
     auto* v=st();
     if(!v->pending) return;
@@ -75,9 +78,10 @@ void flush_pending() {
         throw std::runtime_error(std::string("znn metal command failed: ")+cb.error.localizedDescription.UTF8String);
     } // autoreleasepool
 }
-id<MTLCommandBuffer> begin_pending() {
+MPSCommandBuffer* begin_pending() {
+    device::drain_graph_conv();
     auto* v=st();
-    if(!v->pending) v->pending=[v->queue commandBuffer];
+    if(!v->pending) v->pending=[[MPSCommandBuffer alloc] initWithCommandBuffer:[v->queue commandBuffer]];
     return v->pending; // retainedReferences keeps encoded buffers alive
 }
 void finish_encoding() {
@@ -200,6 +204,8 @@ void fill_f32(void* p,size_t count,float value) {
 
 // ---- 计算派发入口(内核文件使用; 声明见 metal_device.hpp) ----
 namespace device {
+
+#include "metal_graph_conv.hpp"
 
 // Cache only shape-specific kernels, never tensor buffers or mutable weights.
 // New matrices wrap existing buffers and offsets; no host copy or per-op wait.

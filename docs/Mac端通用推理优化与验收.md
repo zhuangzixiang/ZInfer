@@ -362,3 +362,66 @@ python3 tools/compare_macos_native.py "$PWD/build/metal-regression-20261027-1458
 ```
 
 回传新生成的 mac-chain 和 mac-native 目录。只有框架测试及模型比对都通过，才能比较正式均值/P99；逐项比较 shape_auto→hybrid→hybrid_narrow→hybrid_narrow_fused，退化的候选不纳入最终默认策略。当前顺序运行仍可能受温度影响，接近的结果需复跑确认，不作毫秒级保证。
+
+## 2026-10-27：原生卷积、相邻图组合与 CPU 空间 tile
+
+### 提交与实施清单
+
+- [x] 历史优化检查点提交：`5430bb1`，中文提交说明；只本地提交，未推送。
+- [x] 新增真正的 MPSGraph convolution2D 路径，与现有 im2col+MPS GEMM 分开对照。
+- [x] 新增相邻 Conv→LayerNorm / Conv→LayerNorm→SiLU 图内组合，不要求修改 UniFP 调用。
+- [x] 图内部使用 NHWC；输入输出边界保持公开 NCHW 契约，转换成本计入完整调用。
+- [x] CPU depthwise 新增4个相邻空间输出×8通道的固定 tile，复用权重包；旧路径保留做对照。
+- [x] 新增中间结果、连续卷积、同步读回、视图和图链数值回归。
+- [x] Windows CMake 构建通过；常规与强制 CPU tile 两组各1226项检查通过。
+- [x] Python语法、Shell语法检查通过，更新验收包。
+- [ ] M4 编译新增 Objective-C++ / MPSGraph 代码，并通过数值验收。
+- [ ] M4 完成3轮交错性能复测，判定候选去留。当前不得宣称实现了新的毫秒数目标。
+
+### 实现与语义
+
+`ZNN_METAL_GRAPH=conv` 将连续F32推理卷积交给原生 MPSGraph。训练路径仍使用原有实现。图计划按批次、形状、分组、步长、填充、膨胀、偏移和归一化参数缓存，最多128项，不缓存权重数值；每次重新绑定当前GPU缓冲。偏移输入通过图切片处理，不回读CPU。
+
+`ZNN_METAL_GRAPH=chain` 只暂存最近一个尚未编码的卷积；若随后通道轴 LayerNorm 接收该卷积的完整输出，则构建一个组合图。在其它GPU编码、CPU同步读回、输入上传之前，会先执行暂存卷积。保留卷积输出本身作为图输出，保证分支或调用者后续读取中间张量时语义正确。只识别相邻通道归一化，带额外操作、偏置加法隔开的序列不会被错误合并。
+
+组合图在 NHWC 内完成卷积、通道均值/方差、带epsilon仿射归一化，以及可选SiLU。这个实现让系统编译器优化一个完整区间，但**不承诺它一定生成单个GPU kernel，也不等同于全网布局贯通或消除了所有中间张量**。原始卷积中间结果仍有一次输出写回成本，图边界仍可能发生转换。诊断中的 `mpsgraph_conv_norm` 表示组合图的一次编码，不是单kernel硬件计数。
+
+命令缓冲使用 MPSCommandBuffer，沿用现有队列与缓冲生命周期管理。新图路径不额外逐卷积等待CPU；诊断模式仍按原有规则同步。缓存淘汰时保留在途图对象，直到其命令完成。延迟卷积可能在下一个算子的作用域内编码，因此图模式的 `operator_context` 是执行归属，不应解释为原始逐算子独立GPU时间。
+
+`ZNN_CPU_DEPTHWISE_TILE=1` 在现有原生depthwise适用范围内使用新空间tile。默认仍保留既有实现及ARM尺寸/线程门槛；小尺寸不强制切换。测试可额外设置 `ZNN_CPU_DEPTHWISE_NATIVE=1`，用于验证边界与尾部，正式对照不强制此选项。640预期能覆盖高分辨率7×7热点，320若不满足原有门槛则不会因此获得加速。
+
+相关API语义依据 Apple 文档：[MPSGraph](https://developer.apple.com/documentation/metalperformanceshadersgraph/mpsgraph)、[归一化](https://developer.apple.com/documentation/metalperformanceshadersgraph/mpsgraph/normalize(_:mean:variance:gamma:beta:epsilon:name:))。这里只沿通道轴归一化，不把LayerNorm替换成跨批次BatchNorm。
+
+### 验收模式与产物
+
+更新后的 `compare_macos_native.py` 对照：
+
+| 模式 | 内容 |
+| --- | --- |
+| hybrid_narrow | 上轮已验证的混合调度基线 |
+| graph_conv | 原生图卷积，完整计入边界转换 |
+| graph_chain | 原生卷积＋相邻归一化/SiLU图内组合 |
+| cpu_recommended | 既有CPU推荐策略 |
+| cpu_depthwise_tile | CPU相同线程、相同预打包设置，新增空间tile |
+
+先逐模式运行框架测试、1000帧完整调用、模型输出比对、诊断，作为第0轮。随后3轮轮换并反转模式顺序，每尺寸每模式仍1000帧。正式比较以交错复测为主，不能混用诊断逐核同步数据。`性能对比.csv` 新增repeat列；每轮的 `frames.csv` 保留全部阶段，`最长帧阶段.csv` 保存最长20帧。首轮模型一致性失败、框架失败或预期图路径未命中立即停止。
+
+本轮仍是同一张CPU内存RGB重复运行，输入1080×1273、stride3240，FP32，不计图片解码。没有新增数据集或权重修改，没有自动启用候选默认策略。
+
+### Mac 指令
+
+覆盖下载包后使用原有命令，oneDNN无需重建：
+
+```bash
+cd "$HOME/Downloads/UniFP_Metal_acceptance_20261026_v2"
+unzip -o "$HOME/Downloads/UniFP_Mac_optimization_20261027.zip" -d .
+cd ZInfer
+export METAL_CPU_DEPS_DIR="$PWD/build/metal-regression-20261027-133134/cpu-deps"
+unset ZNN_ONEDNN_LIBRARY VECLIB_MAXIMUM_THREADS
+export NATIVE_TEST_ITERATIONS=1000
+export NATIVE_TEST_ROUNDS=3
+bash tools/profile_macos_chain.sh "$PWD/build/metal-regression-20261027-145852" &&
+python3 tools/compare_macos_native.py "$PWD/build/metal-regression-20261027-145852"
+```
+
+回传新的mac-chain/mac-native完整目录。新增MPSGraph代码尚未在当前Windows机器上编译，若Mac构建失败，直接回传build.log；不可用CPU回退或放宽数值阈值代替验收。

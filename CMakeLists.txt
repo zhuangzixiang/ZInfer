@@ -193,7 +193,7 @@ if(ZNN_VULKAN)
 endif()
 if(ZNN_METAL)
     target_compile_definitions(znn PRIVATE ZNN_METAL)
-    target_link_libraries(znn PRIVATE "-framework Metal" "-framework Foundation" "-framework MetalPerformanceShaders")
+    target_link_libraries(znn PRIVATE "-framework Metal" "-framework Foundation" "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph")
 endif()
 
 # Eigen 多线程 GEMM 走 OpenMP(MSVC /openmp; gcc/clang -fopenmp 由下方统一)

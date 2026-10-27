@@ -78,6 +78,42 @@ bool CpuLayout::depthwise(const Tensor& x,const Tensor& w,Tensor& y,const Conv2d
     std::vector<float> weights(size_t(KH*KW*C));
     for(int64_t k=0;k<KH*KW;++k)for(int64_t c=0;c<C;++c)weights[k*C+c]=wp[c*KH*KW+k];
     const float* xp=read(x);float* yp=write(y);
+    const char* tileMode=std::getenv("ZNN_CPU_DEPTHWISE_TILE");
+    if(tileMode && std::strcmp(tileMode,"0")!=0) {
+        // Four adjacent outputs reuse each weight packet. Fixed width avoids
+        // dynamic Eigen head() expressions in the innermost kernel loop.
+        const int64_t cb=(C+7)/8,wb=(WO+3)/4,tasks=N*HO*wb*cb;
+        const int threads=cpu_workers(N*HO*WO*C*KH*KW,tasks);
+        #pragma omp parallel for num_threads(threads) if(threads>1)
+        for(int64_t t=0;t<tasks;++t) {
+            const int64_t c=(t%cb)*8,q=t/cb,ow=(q%wb)*4,oh=(q/wb)%HO,n=q/(wb*HO);
+            const int count=int(std::min<int64_t>(8,C-c)),pixels=int(std::min<int64_t>(4,WO-ow));
+            Eigen::Array<float,8,1> acc[4];for(auto& v:acc)v.setZero();
+            for(int64_t kh=0;kh<KH;++kh) {
+                const int64_t ih=oh*o.stride[0]-o.pad[0]+kh*o.dilation[0];
+                if(ih<0 || ih>=H)continue;
+                for(int64_t kw=0;kw<KW;++kw) {
+                    const float* weight=weights.data()+(kh*KW+kw)*C+c;
+                    Eigen::Array<float,8,1> wv=Eigen::Array<float,8,1>::Zero();
+                    if(count==8)wv=Eigen::Map<const Eigen::Array<float,8,1>>(weight);
+                    else for(int j=0;j<count;++j)wv[j]=weight[j];
+                    for(int i=0;i<pixels;++i) {
+                        const int64_t iw=(ow+i)*o.stride[1]-o.pad[1]+kw*o.dilation[1];
+                        if(iw<0 || iw>=W)continue;
+                        const float* input=xp+((n*H+ih)*W+iw)*C+c;
+                        if(count==8)acc[i]+=Eigen::Map<const Eigen::Array<float,8,1>>(input)*wv;
+                        else for(int j=0;j<count;++j)acc[i][j]+=input[j]*wv[j];
+                    }
+                }
+            }
+            for(int i=0;i<pixels;++i) {
+                float* output=yp+((n*HO+oh)*WO+ow+i)*C+c;
+                if(count==8) {Eigen::Map<Eigen::Array<float,8,1>> dst(output);dst=acc[i];}
+                else for(int j=0;j<count;++j)output[j]=acc[i][j];
+            }
+        }
+        return true;
+    }
     const int64_t tasks=N*HO*WO*blocks;
     const int threads=cpu_workers(N*HO*WO*C*KH*KW,tasks);
     #pragma omp parallel for num_threads(threads) if(threads>1)

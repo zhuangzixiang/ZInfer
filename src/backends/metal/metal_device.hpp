@@ -25,6 +25,12 @@ struct MBuf { id<MTLBuffer> buf; uint64_t off; };
 // MPS uses the same pending command buffer and buffer lifetime tracking.
 void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,bool transpose_b);
 
+// Graph plans contain only shapes. Tensor buffers are bound afresh each execution.
+struct GraphConvShape {int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g;};
+void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& shape,bool defer);
+bool graph_norm(MBuf x,MBuf gamma,MBuf beta,MBuf y,int n,int c,int h,int w,float eps,bool silu);
+void drain_graph_conv();
+
 // grid=总线程数, tg=每线程组线程数(dispatchThreads 语义); 绑定 0/1/2=a/b/y,
 // push 常量走 buffer(3); config 可追加设置(无则传 nil)
 void dispatch(id<MTLComputePipelineState> p, MBuf a, MBuf b, MBuf y,
