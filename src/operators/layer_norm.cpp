@@ -5,6 +5,9 @@
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
 #include <cmath>
+#include "cpu_layout.hpp"
+#include "cpu_parallel.hpp"
+#include <Eigen/Dense>
 
 namespace znn {
 
@@ -18,11 +21,37 @@ struct LayerNormOptions {
     int64_t dim;                   // -1 = 末维(默认); 否则归一化轴
 };
 
-static void layer_norm_cpu(KernelContext& c, Span<const Tensor*> in,
-                           Span<Tensor*> out, const void* o) {
+static void layer_norm_cpu_impl(KernelContext& c, Span<const Tensor*> in,
+                           Span<Tensor*> out, const void* o, bool silu) {
     const LayerNormOptions* a = static_cast<const LayerNormOptions*>(o);
     const int64_t dim = a->dim < 0 ? in[0]->dim_count() - 1 : a->dim;
     const Tensor& x = *in[0];
+    if(dim==1 && x.dim_count()==4 && CpuLayout::enabled() && CpuLayout::has(x)) {
+        const int64_t D=x.size(1), rows=x.numel()/D;
+        const float* xp=CpuLayout::read(x);float* yp=CpuLayout::write(*out[0]);
+        const Eigen::Map<const Eigen::ArrayXf> w(in[1]->data<float>(),D),b(in[2]->data<float>(),D);
+        const int threads=cpu_workers(rows*D*3,rows);
+        #pragma omp parallel for num_threads(threads) if(threads>1)
+        for(int64_t r=0;r<rows;++r) {
+            const Eigen::Map<const Eigen::ArrayXf> row(xp+r*D,D);
+            // Load each channel once for both statistics; keep FP64 accumulation.
+            Eigen::Array<double,4,1> sums=Eigen::Array<double,4,1>::Zero(),squares=sums;
+            int64_t d=0;
+            for(;d+4<=D;d+=4) {
+                const Eigen::Array<double,4,1> v=Eigen::Map<const Eigen::Array<float,4,1>>(xp+r*D+d).cast<double>();
+                sums+=v;squares+=v.square();
+            }
+            double sum=sums.sum(),square=squares.sum();
+            for(;d<D;++d){const double v=xp[r*D+d];sum+=v;square+=v*v;}
+            const double mean=sum/D;
+            const double var=std::max(0.,square/D-mean*mean);
+            const float inv=float(1/std::sqrt(var+a->eps));
+            Eigen::Map<Eigen::ArrayXf> dst(yp+r*D,D);
+            dst=(row-float(mean))*inv*w+b;
+            if(silu)dst=dst/(1.f+(-dst).exp());
+        }
+        return;
+    }
     int64_t inner=1, outer=1;
     for(int64_t d=0;d<x.dim_count();++d) {
         if(d<dim) outer*=x.size(d);
@@ -34,25 +63,59 @@ static void layer_norm_cpu(KernelContext& c, Span<const Tensor*> in,
         const float* bp=in[2]->data<float>(); float* yp=out[0]->data<float>();
         // Adjacent spatial locations share cache lines; reduce channels across
         // a tile instead of striding through the entire tensor per pixel.
-        #pragma omp parallel for if(outer*tiles*D>4096)
+        const int threads=cpu_workers(outer*inner*D*3,outer*tiles);
+        #pragma omp parallel for num_threads(threads) if(threads>1)
         for(int64_t t=0;t<outer*tiles;++t) {
             const int64_t base=(t/tiles)*D*inner+(t%tiles)*128;
             const int n=static_cast<int>(std::min<int64_t>(128,inner-(t%tiles)*128));
-            double sum[128]={}, sq[128]={}; float mean[128],inv[128];
-            for(int64_t d=0;d<D;++d) for(int i=0;i<n;++i) {
-                const double v=xp[base+d*inner+i]; sum[i]+=v; sq[i]+=v*v;
+            Eigen::Array<double,128,1> sum=Eigen::Array<double,128,1>::Zero(),sq=sum;
+            for(int64_t d=0;d<D;++d) {
+                Eigen::Map<const Eigen::ArrayXf> v(xp+base+d*inner,n);
+                sum.head(n)+=v.cast<double>();sq.head(n)+=v.cast<double>().square();
             }
-            for(int i=0;i<n;++i) {const double m=sum[i]/D;mean[i]=float(m);inv[i]=float(1/std::sqrt(std::max(0.,sq[i]/D-m*m)+a->eps));}
-            for(int64_t d=0;d<D;++d) for(int i=0;i<n;++i)
-                yp[base+d*inner+i]=(xp[base+d*inner+i]-mean[i])*inv[i]*wp[d]+bp[d];
+            Eigen::Array<float,128,1> mean,inv;
+            mean.head(n)=(sum.head(n)/D).cast<float>();
+            inv.head(n)=((sq.head(n)/D-(sum.head(n)/D).square()).max(0.)+a->eps).sqrt().inverse().cast<float>();
+            for(int64_t d=0;d<D;++d) {
+                Eigen::Map<const Eigen::ArrayXf> v(xp+base+d*inner,n);
+                Eigen::Map<Eigen::ArrayXf> dst(yp+base+d*inner,n);
+                dst=(v-mean.head(n))*inv.head(n)*wp[d]+bp[d];
+                if(silu)dst=dst/(1.f+(-dst).exp());
+            }
         }
         return;
     }
-    if (dim == in[0]->dim_count() - 1
+    if (!silu && dim == in[0]->dim_count() - 1
         && onednn::layer_norm(*in[0], *in[1], *in[2], *out[0], a->eps)) {
         return;
     }
     layer_norm_ref(c, in, out, o);           // 非末维: oneDNN 不适用, 走 ref
+    if(silu) {
+        Eigen::Map<Eigen::ArrayXf> dst(out[0]->data<float>(),out[0]->numel());
+        dst=dst/(1.f+(-dst).exp());
+    }
+}
+
+static void layer_norm_cpu(KernelContext& c,Span<const Tensor*> in,Span<Tensor*> out,const void* o) {
+    layer_norm_cpu_impl(c,in,out,o,false);
+}
+static void layer_norm_silu_cpu(KernelContext& c,Span<const Tensor*> in,Span<Tensor*> out,const void* o) {
+    if(CpuLayout::has(*in[0])) {
+        // oneDNN's vector exp is faster than invoking Eigen exp per small
+        // channel row. Fuse storage lifetime: normalize into the sole output,
+        // then run the native vector activation in-place (no intermediate).
+        layer_norm_cpu_impl(c,in,out,o,false);
+        const Tensor* activation[]={out[0]};
+        if(onednn::eltwise({activation,1},out,int(dnnl_eltwise_swish),1.f,0.f))return;
+        float* ptr=CpuLayout::read(*out[0]);const int64_t n=out[0]->numel();
+        #pragma omp parallel for if(n>4096)
+        for(int64_t base=0;base<n;base+=4096) {
+            Eigen::Map<Eigen::ArrayXf> dst(ptr+base,std::min<int64_t>(4096,n-base));
+            dst=dst/(1.f+(-dst).exp());
+        }
+        return;
+    }
+    layer_norm_cpu_impl(c,in,out,o,true);
 }
 
 
@@ -157,6 +220,19 @@ Tensor layer_norm_apply(const Tensor& x, const Tensor& w, const Tensor& b,
     const Tensor* ins[3] = {&x, &w, &b};
     return OpDispatcher::instance().run(&g_layer_norm_operator,
                                         Span<const Tensor*>(ins, 3), &o);
+}
+
+Tensor layer_norm_silu_apply(const Tensor& x,const Tensor& w,const Tensor& b,double eps,int64_t dim) {
+    // Composition preserves native GPU kernels and the existing autograd tape.
+    // No-grad CPU/Metal F32 uses a fused kernel; training preserves the tape.
+    if(Runtime::grad_enabled() || (x.device()!=Device::CPU && x.device()!=Device::Metal) || x.dtype()!=DType::F32
+       || dynlib::onednn::family_off("ln_silu")
+       || !x.is_contiguous() || !w.is_contiguous() || !b.is_contiguous())
+        return Activator::silu(layer_norm_apply(x,w,b,eps,dim));
+    static const Operator op={"layer_norm_silu",layer_norm_infer,nullptr,layer_norm_silu_cpu,
+        {layer_norm_silu_cpu,nullptr,ZNN_METAL_K(layer_norm_silu_metal),nullptr},sizeof(LayerNormOptions)};
+    const LayerNormOptions o{eps,dim};const Tensor* ins[]={&x,&w,&b};
+    return OpDispatcher::instance().run(&op,{ins,3},&o);
 }
 
 } // namespace znn

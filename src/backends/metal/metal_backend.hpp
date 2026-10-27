@@ -30,6 +30,8 @@ void   copy_device_to_host_off(void* dst, const void* src, size_t soff,
                                size_t bytes);
 void   copy_device_to_device(void* dst, const void* src, size_t bytes);
 
+void layer_norm_silu_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+
 // ---- 算子内核(MSL 见 metal_kernels.mm 内嵌字符串) ----
 void add_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void sub_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
@@ -81,6 +83,7 @@ void layer_norm_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const 
 void batch_norm2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void cross_entropy_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void mse_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+void conv2d_fused_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void conv2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void max_pool2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void avg_pool2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);

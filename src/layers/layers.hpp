@@ -8,6 +8,7 @@
 #include "znn.hpp"
 #include <random>
 #include <vector>
+#include <memory>
 
 namespace znn {
 
@@ -34,10 +35,16 @@ class Conv2dLayer final : public Layer {
 public:
     Conv2dLayer(int64_t in_ch, int64_t out_ch, Shape kernel,
                 const Conv2dOptions& options, bool bias);
+    ~Conv2dLayer() override;
     Tensor forward(const Tensor& x) override;
+    Tensor forward_silu(const Tensor& x) override;
     std::vector<Tensor> params() const override;
-    void train(bool) override {}
+    void train(bool mode) override;
+    bool prepare_inference(bool enabled = true) override;
 private:
+    Tensor forward_impl(const Tensor& x,bool silu);
+    struct InferenceState;
+    std::unique_ptr<InferenceState> inference_;
     Tensor w_, b_;
     Conv2dOptions options_;
     bool has_bias_;
@@ -60,6 +67,7 @@ class LayerNormLayer final : public Layer {
 public:
     LayerNormLayer(int64_t normalized_dim, double eps, int64_t dim = -1);
     Tensor forward(const Tensor& x) override;
+    Tensor forward_silu(const Tensor& x) override;
     std::vector<Tensor> params() const override;
     void train(bool) override {}
 private:

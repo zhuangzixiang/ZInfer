@@ -8,11 +8,13 @@
 #pragma once
 #include "operator.hpp"
 #include "dynlib.hpp"   // dnnl.h 类型与动态加载指针
+#include <memory>
 
 namespace znn {
 namespace onednn {
 
 bool available();   // = dynlib::available_onednn()
+CpuPlanStats plan_stats();
 
 // 逐元素(9 一元共用, alg 见实现): 输入连续同形
 bool eltwise(Span<const Tensor*> in, Span<Tensor*> out, int alg,
@@ -31,8 +33,20 @@ bool gemm(const float* A, int lda, const float* B, int ldb,
           float* C, int ldc, int M, int N, int K, bool trans_b);
 
 // 卷积(NCHW/OIHW, 分组不支持→false)
+// The owner supplies a private immutable weight snapshot for this object's
+// entire lifetime. Refreshing weights must destroy/recreate this plan.
+class PreparedConv2d {
+public:
+    PreparedConv2d();
+    ~PreparedConv2d();
+    bool run(const Tensor&, const Tensor&, Tensor&, const Conv2dOptions&,
+             const_dnnl_memory_desc_t, const_dnnl_memory_desc_t, const_dnnl_memory_desc_t);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 bool conv2d(const Tensor& x, const Tensor& w, Tensor& y,
-            const Conv2dOptions& o);
+            const Conv2dOptions& o, PreparedConv2d* prepared = nullptr);
 
 // 池化(kernel {kh,kw}; avg 除以有效元素数)
 bool pool2d(const Tensor& x, Tensor& y, Shape kernel, const Pool2dOptions& o,

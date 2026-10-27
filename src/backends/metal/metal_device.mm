@@ -12,10 +12,18 @@
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include <array>
+#include <list>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <cstdlib>
+#include <vector>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include "op_profile.hpp"
 
 namespace znn {
 namespace metal_backend {
@@ -28,6 +36,10 @@ struct MtlState {
     id<MTLCommandQueue> queue = nil;
     id<MTLCommandBuffer> pending = nil;
     unsigned encoded = 0;
+    uint64_t completed = 0;
+    size_t cached = 0, allocations = 0, reuses = 0;
+    struct Cached { id<MTLBuffer> buffer; size_t bytes; uint64_t ready; };
+    std::vector<Cached> pool;
     bool ok = false;
 };
 MtlState* st() {
@@ -35,14 +47,33 @@ MtlState* st() {
     return &s;
 }
 
+bool profiling() { const char* p=std::getenv("ZNN_METAL_PROFILE"); return p && *p; }
+size_t pool_budget() {
+    static size_t bytes=[] { const char* p=std::getenv("ZNN_METAL_POOL_MB");
+        return size_t(p ? std::min(4096, std::max(0, std::atoi(p))) : 256)*1024*1024; }();
+    return bytes;
+}
 void flush_pending() {
+    @autoreleasepool {
     auto* v=st();
     if(!v->pending) return;
     auto cb=v->pending;
     v->pending=nil; v->encoded=0;
+    auto start=std::chrono::steady_clock::now();
     [cb commit]; [cb waitUntilCompleted];
+    ++v->completed;
+    if(profiling()) {
+        static FILE* f=[] { FILE* f=std::fopen(std::getenv("ZNN_METAL_PROFILE"),"w");
+            if(f)std::fprintf(f,"label,gpu_ms,submit_wait_ms,allocations,reuses,cached_bytes,operator_context\n"); return f; }();
+        if(f) { std::fprintf(f,"%s,%.6f,%.6f,%zu,%zu,%zu,%s\n",
+            cb.label ? cb.label.UTF8String : "batch",
+            (cb.GPUEndTime-cb.GPUStartTime)*1000.,
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),
+            v->allocations,v->reuses,v->cached,znn::profiling::context().c_str()); std::fflush(f); }
+    }
     if(cb.status==MTLCommandBufferStatusError)
         throw std::runtime_error(std::string("znn metal command failed: ")+cb.error.localizedDescription.UTF8String);
+    } // autoreleasepool
 }
 id<MTLCommandBuffer> begin_pending() {
     auto* v=st();
@@ -51,7 +82,7 @@ id<MTLCommandBuffer> begin_pending() {
 }
 void finish_encoding() {
     const char* eager=std::getenv("ZNN_METAL_EAGER");
-    if(++st()->encoded>=1024 || (eager && std::strcmp(eager,"0")!=0)) flush_pending();
+    if(++st()->encoded>=1024 || profiling() || (eager && std::strcmp(eager,"0")!=0)) flush_pending();
 }
 
 bool init_metal() {
@@ -79,16 +110,34 @@ bool available() {
 }
 
 void* alloc(size_t bytes) {
+    @autoreleasepool {
     if (!st()->ok || bytes == 0) return nullptr;
+    auto* v=st();
+    auto best=v->pool.end();
+    for(auto i=v->pool.begin();i!=v->pool.end();++i)
+        if(i->ready<=v->completed && i->bytes>=bytes && i->bytes-bytes<=bytes/4
+            && (best==v->pool.end() || i->bytes<best->bytes))best=i;
+    if(best!=v->pool.end()) {
+        auto item=*best;v->cached-=item.bytes;v->pool.erase(best);++v->reuses;
+        return new MtlBuf{item.buffer,item.buffer.contents,item.bytes};
+    }
+    ++v->allocations;
     id<MTLBuffer> buf = [st()->device newBufferWithLength:bytes
                                                   options:MTLStorageModeShared];
     if (!buf) return nullptr;
     return new MtlBuf{buf, buf.contents, bytes};
+    } // autoreleasepool
 }
 
 void free(void* p) {
     if (!p) return;
-    delete static_cast<MtlBuf*>(p);      // ARC 释放 MTLBuffer
+    auto* b=static_cast<MtlBuf*>(p);auto* v=st();
+    // Never reuse a buffer until all commands that could reference it complete.
+    if(b->cap<=pool_budget() && v->cached<=pool_budget()-b->cap) {
+        v->pool.push_back({b->buffer,b->cap,v->completed+(v->pending ? 1 : 0)});
+        v->cached+=b->cap;
+    }
+    delete b;
 }
 
 void copy_host_to_device(void* dst, const void* src, size_t bytes) {
@@ -108,6 +157,7 @@ void copy_device_to_host_off(void* dst, const void* src, size_t soff,
 }
 
 void copy_device_to_device(void* dst, const void* src, size_t bytes) {
+    @autoreleasepool {
     MtlState* v = st();
     id<MTLCommandBuffer> cb = begin_pending();
     id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
@@ -117,13 +167,20 @@ void copy_device_to_device(void* dst, const void* src, size_t bytes) {
                  toBuffer:d->buffer destinationOffset:0 size:bytes];
     [enc endEncoding];
     finish_encoding();
+    } // autoreleasepool
 }
 
 void memset0(void* p, size_t bytes) {
-    flush_pending();
-    memset(static_cast<MtlBuf*>(p)->mapped, 0, bytes);       // 共享内存
+    @autoreleasepool {
+    if(!bytes)return;
+    if(bytes%4) { flush_pending(); std::memset(static_cast<MtlBuf*>(p)->mapped,0,bytes); return; }
+    auto cb=begin_pending(); auto enc=[cb blitCommandEncoder];
+    [enc fillBuffer:static_cast<MtlBuf*>(p)->buffer range:NSMakeRange(0,bytes) value:0];
+    [enc endEncoding];finish_encoding();
+    } // autoreleasepool
 }
 void fill_f32(void* p,size_t count,float value) {
+    @autoreleasepool {
     if(!count)return;
     static id<MTLComputePipelineState> pipe=nil;
     if(!pipe)pipe=device::pipeline(R"MSL(
@@ -138,21 +195,74 @@ void fill_f32(void* p,size_t count,float value) {
     uint64_t n=count;[enc setBytes:&n length:sizeof(n) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [enc endEncoding];finish_encoding();
+    } // autoreleasepool
 }
 
 // ---- 计算派发入口(内核文件使用; 声明见 metal_device.hpp) ----
 namespace device {
 
+// Cache only shape-specific kernels, never tensor buffers or mutable weights.
+// New matrices wrap existing buffers and offsets; no host copy or per-op wait.
+void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,bool transpose_b) {
+    @autoreleasepool {
+    if(m<=0 || n<=0 || k<=0)throw std::runtime_error("znn MPS GEMM: invalid dimensions");
+    using Key=std::array<int,7>;
+    struct Plan {Key key; MPSMatrixMultiplication* kernel; MPSMatrixDescriptor *left,*right,*output;};
+    static std::list<Plan> cache;
+    const Key key={m,n,k,lda,ldb,ldc,int(transpose_b)};
+    auto it=std::find_if(cache.begin(),cache.end(),[&](const Plan& p){return p.key==key;});
+    if(it!=cache.end())cache.splice(cache.begin(),cache,it);
+    else {
+        MPSMatrixMultiplication* kernel=[[MPSMatrixMultiplication alloc] initWithDevice:st()->device
+            transposeLeft:NO transposeRight:transpose_b resultRows:m resultColumns:n
+            interiorColumns:k alpha:1.0 beta:0.0];
+        if(!kernel)throw std::runtime_error("znn MPS GEMM: kernel creation failed");
+        auto descriptor=[](int rows,int cols,int stride) {
+            return [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols
+                rowBytes:NSUInteger(stride)*sizeof(float) dataType:MPSDataTypeFloat32];
+        };
+        cache.push_front({key,kernel,descriptor(m,k,lda),
+            descriptor(transpose_b?n:k,transpose_b?k:n,ldb),descriptor(m,n,ldc)});
+        if(cache.size()>128)cache.pop_back();
+    }
+    auto matrix=[](MBuf b,int rows,int cols,int stride,MPSMatrixDescriptor* desc)->MPSMatrix* {
+        if(stride<cols || b.off%sizeof(float) || !b.buf ||
+           b.off+(uint64_t(rows-1)*stride+cols)*sizeof(float)>b.buf.length)
+            throw std::runtime_error("znn MPS GEMM: invalid buffer extent/stride");
+        MPSMatrix* value=[[MPSMatrix alloc] initWithBuffer:b.buf offset:b.off descriptor:desc];
+        if(!value)throw std::runtime_error("znn MPS GEMM: matrix creation failed");
+        return value;
+    };
+    MPSMatrix* left=matrix(a,m,k,lda,cache.front().left);
+    MPSMatrix* right=matrix(b,transpose_b?n:k,transpose_b?k:n,ldb,cache.front().right);
+    MPSMatrix* result=matrix(y,m,n,ldc,cache.front().output);
+    auto cb=begin_pending();if(profiling())cb.label=@"mps_gemm";
+    [cache.front().kernel encodeToCommandBuffer:cb leftMatrix:left rightMatrix:right resultMatrix:result];
+    finish_encoding();
+    }
+}
+
+bool supports_simd_matrix() {
+    if(@available(macOS 11.0,iOS 14.0,*))return [st()->device supportsFamily:MTLGPUFamilyApple7];
+    return false;
+}
 id<MTLBuffer> buf_of(void* p) { return static_cast<MtlBuf*>(p)->buffer; }
 void* mapped_of(void* p) { flush_pending(); return static_cast<MtlBuf*>(p)->mapped; }
 
 // MSL 源码 → 管线(驱动运行时编译; Metal 官方路径, 无离线工具)
 id<MTLComputePipelineState> pipeline(const char* msl, const char* name) {
+    @autoreleasepool {
     NSError* err = nil;
     NSString* src = [NSString stringWithUTF8String:msl];
-    id<MTLLibrary> lib = [st()->device newLibraryWithSource:src
-                                                    options:nil
-                                                      error:&err];
+    struct Library {std::string source;id<MTLLibrary> library;};
+    static std::list<Library> libraries;
+    auto found=std::find_if(libraries.begin(),libraries.end(),[&](const Library& v){return v.source==msl;});
+    id<MTLLibrary> lib=nil;
+    if(found!=libraries.end()){libraries.splice(libraries.begin(),libraries,found);lib=libraries.front().library;}
+    else {
+        lib=[st()->device newLibraryWithSource:src options:nil error:&err];
+        if(lib){libraries.push_front({msl,lib});if(libraries.size()>64)libraries.pop_back();}
+    }
     if (!lib) {
         throw std::runtime_error(std::string("znn metal: MSL compile failed: ")
                                  + err.localizedDescription.UTF8String);
@@ -163,23 +273,29 @@ id<MTLComputePipelineState> pipeline(const char* msl, const char* name) {
         throw std::runtime_error("znn metal: kernel function not found");
     }
     NSError* perr = nil;
-    id<MTLComputePipelineState> p =
-        [st()->device newComputePipelineStateWithFunction:fn error:&perr];
+    MTLComputePipelineDescriptor* descriptor=[[MTLComputePipelineDescriptor alloc] init];
+    descriptor.computeFunction=fn;
+    descriptor.label=[NSString stringWithUTF8String:name];
+    id<MTLComputePipelineState> p = [st()->device newComputePipelineStateWithDescriptor:descriptor
+        options:MTLPipelineOptionNone reflection:nil error:&perr];
     if (!p) {
         throw std::runtime_error(std::string("znn metal: pipeline failed: ")
                                  + perr.localizedDescription.UTF8String);
     }
     return p;
+    } // autoreleasepool
 }
 
 void dispatch(id<MTLComputePipelineState> p, MBuf a, MBuf b, MBuf y,
               const void* push, size_t push_size,
               MTLSize grid, MTLSize tg,
               void (^config)(id<MTLComputeCommandEncoder>)) {
+    @autoreleasepool {
     MtlState* v = st();
     id<MTLCommandBuffer> cb = begin_pending();
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:p];
+    enc.label=p.label; if(profiling()) cb.label=p.label;
     [enc setBuffer:a.buf offset:a.off atIndex:0];   // 视图偏移在绑定折叠
     [enc setBuffer:b.buf offset:b.off atIndex:1];
     [enc setBuffer:y.buf offset:y.off atIndex:2];
@@ -190,15 +306,18 @@ void dispatch(id<MTLComputePipelineState> p, MBuf a, MBuf b, MBuf y,
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
     finish_encoding();
+    } // autoreleasepool
 }
 
 void dispatch_bufs(id<MTLComputePipelineState> p, const MBuf* bufs,
                    int nbuf, const void* push, size_t push_size,
                    MTLSize grid, MTLSize tg) {
+    @autoreleasepool {
     MtlState* v = st();
     id<MTLCommandBuffer> cb = begin_pending();
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:p];
+    enc.label=p.label; if(profiling()) cb.label=p.label;
     for (int i = 0; i < nbuf; ++i) {
         [enc setBuffer:bufs[i].buf offset:bufs[i].off atIndex:(NSUInteger)i];
     }
@@ -208,16 +327,19 @@ void dispatch_bufs(id<MTLComputePipelineState> p, const MBuf* bufs,
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
     finish_encoding();
+    } // autoreleasepool
 }
 
 void dispatch_bufs_tg(id<MTLComputePipelineState> p, const MBuf* bufs,
                       int nbuf, const void* push, size_t push_size,
                       MTLSize grid, MTLSize tg,
                       NSUInteger tg0_bytes, NSUInteger tg1_bytes) {
+    @autoreleasepool {
     MtlState* v = st();
     id<MTLCommandBuffer> cb = begin_pending();
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:p];
+    enc.label=p.label; if(profiling()) cb.label=p.label;
     for (int i = 0; i < nbuf; ++i) {
         [enc setBuffer:bufs[i].buf offset:bufs[i].off atIndex:(NSUInteger)i];
     }
@@ -229,6 +351,7 @@ void dispatch_bufs_tg(id<MTLComputePipelineState> p, const MBuf* bufs,
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
     [enc endEncoding];
     finish_encoding();
+    } // autoreleasepool
 }
 
 } // namespace device

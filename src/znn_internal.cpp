@@ -3,6 +3,8 @@
 // (引擎在 autograd/op_dispatcher; 层/优化器在各自目录; 算子在 operators/)
 // ============================================================================
 #include "znn_internal.hpp"
+#include "cpu_memory.hpp"
+#include "cpu_layout.hpp"
 #include "backend_slots.hpp"
 
 #include "autograd.hpp"
@@ -12,6 +14,9 @@
 #include <type_traits>
 
 namespace znn {
+CpuPlanStats Runtime::cpu_plan_stats() {
+    auto result=onednn::plan_stats();result.layout_materializations=CpuLayout::materializations();return result;
+}
 
 namespace impl {
 
@@ -303,7 +308,7 @@ Storage* Storage::create(size_t bytes, Device device) {
     check_cpu(device);
     Storage* s = new Storage(bytes, device);
     if (bytes > 0) {
-        s->data_ = ::operator new(bytes);    // 未初始化, 调用方负责填充
+        s->data_ = cpu_acquire(bytes);    // 未初始化, 调用方负责填充
     }
     return s;
 }
@@ -323,7 +328,7 @@ Storage::~Storage() {
     } else if (device_ == Device::Metal) {
         ZNN_METAL_CALL(metal_backend::free(data_));
     } else {
-        ::operator delete(data_);
+        cpu_release(data_, bytes_);
     }
 }
 
@@ -376,6 +381,7 @@ Tensor::Impl::~Impl() {
 
 Tensor::Impl* Tensor::Impl::make_view(const Impl* src, const Shape& shape,
                                       const int64_t (&strides)[8], int64_t offset) {
+    if(src->storage)src->storage->data(); // Public views always alias row-major storage.
     Impl* v = new Impl();
     v->storage = src->storage ? src->storage->retain() : nullptr;
     v->offset = offset;

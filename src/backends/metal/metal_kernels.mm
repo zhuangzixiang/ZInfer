@@ -14,9 +14,14 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include "operators/shared.hpp"
 #include "operators/batch_norm_options.hpp"
+#include "operators/conv_fused_options.hpp"
+#include "backends/metal/metal_conv_simd.hpp"
+#include <array>
+#include <list>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -80,42 +85,49 @@ const char* kMslGemm = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
+kernel void gemm_small(device const float* a [[buffer(0)]],device const float* b [[buffer(1)]],
+ device float* y [[buffer(2)]],constant const int* pc [[buffer(3)]],
+ uint2 gid [[thread_position_in_grid]],uint2 tid [[thread_position_in_threadgroup]]) {
+ int row=int(gid.y),col=int(gid.x),lr=int(tid.y),lc=int(tid.x);
+ threadgroup float aa[16][17],bb[16][17];float acc=0;
+ for(int base=0;base<pc[2];base+=16) {
+   int ka=base+lc,kb=base+lr;
+   aa[lr][lc]=(row<pc[0]&&ka<pc[2])?a[row*pc[3]+ka]:0.f;
+   bb[lr][lc]=(col<pc[1]&&kb<pc[2])?b[pc[6]?col*pc[4]+kb:kb*pc[4]+col]:0.f;
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   for(int k=0;k<16;++k)acc+=aa[lr][k]*bb[k][lc];
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ if(row<pc[0]&&col<pc[1])y[row*pc[5]+col]=acc;
+}
+
 kernel void gemm(device const float* a [[buffer(0)]],
                  device const float* b [[buffer(1)]],
                  device float* y [[buffer(2)]],
                  constant const int* pc [[buffer(3)]], uint3 tpig [[thread_position_in_grid]], uint3 tpit [[thread_position_in_threadgroup]]) {
-    // pc = {M, N, K, lda, ldb, ldc, TB}
-    const int row = (int)(tpig.y);
-    const int col = (int)(tpig.x);
-    const int lr = (int)(tpit.y);
-    const int lc = (int)(tpit.x);
-    const bool inr = (row < pc[0]) && (col < pc[1]);
-
-    threadgroup float ta[8][9];
-    threadgroup float tb[8][9];
-
-    float acc = 0.0f;
-    const int tiles = (pc[2] + 7) / 8;
-    for (int t = 0; t < tiles; ++t) {
-        const int ka = t * 8 + lc;
-        // ta 按 row 守、tb 按 col 守(独立): 边界 tile 时读者所需单元必被
-        // 同行/同列线程写过; 若联合守(inr)会漏写 → 读到未初始化 threadgroup
-        ta[lr][lc] = (row < pc[0] && ka < pc[2]) ? a[row * pc[3] + ka] : 0.0f;
-        const int kb = t * 8 + lr;
-        if (pc[6] == 1) {
-            tb[lc][lr] = (col < pc[1] && kb < pc[2]) ? b[col * pc[4] + kb] : 0.0f;
-        } else {
-            tb[lc][lr] = (col < pc[1] && kb < pc[2]) ? b[kb * pc[4] + col] : 0.0f;
+    // 32x32 output tile, 16x16 threads, four accumulators per thread.
+    const int lr=int(tpit.y),lc=int(tpit.x);
+    const int row=int(tpig.y)/16*32+lr,col=int(tpig.x)/16*32+lc;
+    threadgroup float aTile[32][17], bTile[16][33];
+    float acc00=0,acc01=0,acc10=0,acc11=0;
+    for(int base=0;base<pc[2];base+=16) {
+        int ka=base+lc,kb=base+lr;
+        for(int t=0;t<2;++t) {
+            int r=row+t*16,c=col+t*16;
+            aTile[lr+t*16][lc]=(r<pc[0] && ka<pc[2])?a[r*pc[3]+ka]:0.f;
+            bTile[lr][lc+t*16]=(c<pc[1] && kb<pc[2])?b[pc[6]?c*pc[4]+kb:kb*pc[4]+c]:0.f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int k = 0; k < 8; ++k) {
-            acc += ta[lr][k] * tb[lc][k];
+        for(int k=0;k<16;++k) {
+            float a0=aTile[lr][k],a1=aTile[lr+16][k],b0=bTile[k][lc],b1=bTile[k][lc+16];
+            acc00+=a0*b0;acc01+=a0*b1;acc10+=a1*b0;acc11+=a1*b1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (inr) {
-        y[row * pc[5] + col] = acc;
-    }
+    if(row<pc[0] && col<pc[1])y[row*pc[5]+col]=acc00;
+    if(row<pc[0] && col+16<pc[1])y[row*pc[5]+col+16]=acc01;
+    if(row+16<pc[0] && col<pc[1])y[(row+16)*pc[5]+col]=acc10;
+    if(row+16<pc[0] && col+16<pc[1])y[(row+16)*pc[5]+col+16]=acc11;
 }
 )MSL";
 
@@ -191,6 +203,8 @@ kernel void softmax_dim(device const float* x [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float mx = sh[0];
+    // All lanes must consume the maximum before sh is reused for sums.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float acc = 0.0f;
     for (int j = lane; j < pc[1]; j += 256) {
         const float e = exp(x[base + j * pc[2]] - mx);
@@ -366,12 +380,26 @@ void silu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const
 namespace {
 void gemm_run(const Tensor& a, const Tensor& b, Tensor& y,
               int M, int N, int K, int lda, int ldb, int tb) {
-    static id<MTLComputePipelineState> p = nil;
+    if(const char* enabled=std::getenv("ZNN_METAL_MPS")) {
+        if(std::strcmp(enabled,"0")!=0 && M>0 && N>0 && K>0) {
+            device::mps_gemm(mbuf(a),mbuf(b),mbuf(y),M,N,K,lda,ldb,N,tb!=0);
+            return;
+        }
+    }
+    static id<MTLComputePipelineState> p = nil,small=nil;
+    if(M<16 || N<16) {
+        if(!small)small=device::pipeline(kMslGemm,"gemm_small");
+        const int pc[7]={M,N,K,lda,ldb,N,tb};
+        device::dispatch(small,mbuf(a),mbuf(b),mbuf(y),pc,sizeof(pc),
+            MTLSizeMake(rup(N,16),rup(M,16),1),MTLSizeMake(16,16,1),nil);
+        return;
+    }
     if (!p) p = device::pipeline(kMslGemm, "gemm");
-    const int pc[7] = {M, N, K, lda, ldb, (int)y.size(1), tb};
+    // Output is a logical M x N matrix even when y is an NCHW tensor.
+    const int pc[7] = {M, N, K, lda, ldb, N, tb};
     device::dispatch(p, mbuf(a), mbuf(b), mbuf(y), pc, sizeof(pc),
-                     MTLSizeMake(rup((uint32_t)N, 8), rup((uint32_t)M, 8), 1),
-                     MTLSizeMake(8, 8, 1), nil);
+                     MTLSizeMake(rup((uint32_t)N, 32)/2, rup((uint32_t)M, 32)/2, 1),
+                     MTLSizeMake(16, 16, 1), nil);
 }
 } // namespace
 
@@ -392,10 +420,13 @@ void linear_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     Tensor& y = *out[0];
     require(x.is_contiguous() && w.is_contiguous() && y.is_contiguous(),
             "linear needs contiguous");
-    require(in.size() <= 2 || !in[2],
-            "linear bias use add op composition");
     gemm_run(x, w, y, (int)x.size(0), (int)w.size(0), (int)x.size(1),
              (int)x.size(1), (int)w.size(1), 1);
+    if (in.size() > 2 && in[2]) {
+        // Native Metal broadcast add into the existing output; no host fallback.
+        const Tensor* args[2] = {&y, in[2]};
+        elementwise(Span<const Tensor*>(args, 2), out, 0);
+    }
 }
 
 // ---- 规约 / softmax ----
@@ -422,7 +453,7 @@ void reduce_run(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim, bool mea
     }
     const uint32_t total = (uint32_t)pc[0];
     device::dispatch(p, mbuf(x), mbuf(x), mbuf(y), pc, sizeof(pc),
-                     MTLSizeMake(total, 1, 1), MTLSizeMake(256, 1, 1), nil);
+                     MTLSizeMake(size_t(total) * 256, 1, 1), MTLSizeMake(256, 1, 1), nil);
 }
 } // namespace
 
@@ -467,10 +498,10 @@ void upsample2x_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     static id<MTLComputePipelineState> p = nil;
     if (!p) p = device::pipeline(kMslUpsample, "upsample2x");
     const int pc[3] = {(int)x.numel(), (int)x.size(3), (int)(x.size(3) * 2)};
-    const device::MBuf bufs[2] = {mbuf(x), mbuf(*out[0])};
-    device::dispatch_bufs(p, bufs, 2, pc, sizeof(pc),
+    // Shader uses x=0, y=2, constants=3 (not the buffer-list ABI at 8).
+    device::dispatch(p, mbuf(x), mbuf(x), mbuf(*out[0]), pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)pc[0], 256), 1, 1),
-                          MTLSizeMake(256, 1, 1));
+                          MTLSizeMake(256, 1, 1), nil);
 }
 
 void softmax_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
@@ -507,7 +538,7 @@ void softmax_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         pc[0] *= (int)x.size(k);
     }
     device::dispatch(pd, mbuf(x), mbuf(x), mbuf(y), pc, sizeof(pc),
-                     MTLSizeMake((uint32_t)pc[0], 1, 1), MTLSizeMake(256, 1, 1), nil);
+                     MTLSizeMake(size_t(pc[0]) * 256, 1, 1), MTLSizeMake(256, 1, 1), nil);
 }
 
 // ---- 直连内核(unary_bwd 经注册表槽位; 其余经 backend_slots 宏直调) ----
@@ -813,7 +844,8 @@ kernel void lnrow(device const float* x [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = rsqrt(sv[0] + as_type<float>(pc[4]));
     for (int i = lid; i < pc[1]; i += 256) {
-        y[base + i] = (x[base + i] - sm[0]) * inv * w[i] + b[i];
+        float v = (x[base + i] - sm[0]) * inv * w[i] + b[i];
+        y[base+i] = pc[6] ? v/(1.f+exp(-v)) : v;
     }
 }
 
@@ -829,7 +861,7 @@ kernel void lngroup(device const float* x [[buffer(0)]],
  sm[lid]=s;sv[lid]=q;threadgroup_barrier(mem_flags::mem_threadgroup);
  s=0;q=0;for(int j=0;j<8;++j){s+=sm[j*32+lane];q+=sv[j*32+lane];}
  float mu=s/float(pc[1]),inv=rsqrt(max(q/float(pc[1])-mu*mu,0.0f)+as_type<float>(pc[4]));
- if(g<pc[0])for(int d=part;d<pc[1];d+=8)y[base+d*pc[3]]=(x[base+d*pc[3]]-mu)*inv*w[d]+b[d];
+ if(g<pc[0])for(int d=part;d<pc[1];d+=8){float v=(x[base+d*pc[3]]-mu)*inv*w[d]+b[d]; y[base+d*pc[3]]=pc[6] ? v/(1.f+exp(-v)) : v;}
 }
 
 kernel void bnchannel(device const float* x [[buffer(0)]],
@@ -859,6 +891,8 @@ kernel void bnchannel(device const float* x [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mu = sm[0];
+        // All lanes must read the mean before the variance pass reuses sm.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float lq = 0.0f;
         for (int i = lid; i < m; i += 256) {
             const float t = x[((i / hw) * pc[1] + c) * hw + i % hw] - mu;
@@ -977,6 +1011,87 @@ kernel void convfwd(device const float* x [[buffer(0)]],
         }
     }
     y[i] = acc;
+}
+
+// Implicit GEMM: reuse each weight/input tile across 32 output channels/pixels.
+// No im2col activation buffer; groups and batches are separate z-grid slices.
+// Eight output channels by 32 pixels: avoid idle channel lanes in narrow heads.
+kernel void conv_columns(device const float* x [[buffer(0)]],device float* col [[buffer(1)]],
+ constant const int* p [[buffer(8)]],uint tid [[thread_position_in_grid]]) {
+ int C=p[0],H=p[1],W=p[2],KH=p[3],KW=p[4],Cg=p[5],WO=p[6],T=p[7];
+ int K=Cg*KH*KW;
+ if(tid>=uint(K*T))return;
+ int k=int(tid)/T,pos=p[8]+int(tid)%T,rem=k%(KH*KW);
+ int ih=(pos/WO)*p[9]-p[11]+(rem/KW)*p[13];
+ int iw=(pos%WO)*p[10]-p[12]+(rem%KW)*p[14];
+ int c=p[16]*Cg+k/(KH*KW),n=p[15];
+ col[tid]=(ih>=0&&ih<H&&iw>=0&&iw<W)?x[((n*C+c)*H+ih)*W+iw]:0.f;
+}
+
+kernel void convtile_narrow(device const float* x [[buffer(0)]],device const float* wt [[buffer(1)]],
+ device float* y [[buffer(3)]],constant const ConvPc& pc [[buffer(8)]],
+ uint3 gid [[thread_position_in_grid]],uint3 tid [[thread_position_in_threadgroup]]) {
+ int lr=int(tid.y),lc=int(tid.x),row=int(gid.y),col=int(gid.x)/16*32+lc;
+ int batch=int(gid.z)/pc.g,grp=int(gid.z)%pc.g;
+ int cg=pc.c/pc.g,og=pc.o/pc.g,S=pc.ho*pc.wo,K=cg*pc.kh*pc.kw;
+ threadgroup float a[8][17],b[16][33];float acc0=0,acc1=0;
+ for(int k=0;k<K;k+=16) {
+   int ka=k+lc;a[lr][lc]=(row<og&&ka<K)?wt[(grp*og+row)*K+ka]:0.f;
+   for(int kr=0;kr<2;++kr)for(int kc=0;kc<2;++kc) {
+     int kb=k+lr+8*kr,cc=col+16*kc;float v=0;
+     if(kb<K&&cc<S) {
+       int ic=grp*cg+kb/(pc.kh*pc.kw),rem=kb%(pc.kh*pc.kw);
+       int ih=(cc/pc.wo)*pc.sh-pc.ph+(rem/pc.kw)*pc.dh;
+       int iw=(cc%pc.wo)*pc.sw-pc.pw+(rem%pc.kw)*pc.dw;
+       if(ih>=0&&ih<pc.h&&iw>=0&&iw<pc.w)v=x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw];
+     }
+     b[lr+kr*8][lc+kc*16]=v;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   for(int j=0;j<16;++j){float av=a[lr][j];acc0+=av*b[j][lc];acc1+=av*b[j][lc+16];}
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ int base=(batch*pc.o+grp*og+row)*S+col;
+ if(row<og&&col<S)y[base]=acc0;
+ if(row<og&&col+16<S)y[base+16]=acc1;
+}
+
+kernel void convtile(device const float* x [[buffer(0)]],
+ device const float* wt [[buffer(1)]], device float* y [[buffer(3)]],
+ constant const ConvPc& pc [[buffer(8)]],
+ uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) {
+ int lr=int(tid.y),lc=int(tid.x);
+ int col=int(gid.x)/16*32+lc,row=int(gid.y)/16*32+lr;
+ int batch=int(gid.z)/pc.g,grp=int(gid.z)%pc.g;
+ int cg=pc.c/pc.g,og=pc.o/pc.g,spatial=pc.ho*pc.wo,K=cg*pc.kh*pc.kw;
+ threadgroup float a[32][17],b[16][33];
+ float acc00=0,acc01=0,acc10=0,acc11=0;
+ for(int k=0;k<K;k+=16) {
+   int ka=k+lc,kb=k+lr;
+   for(int t=0;t<2;++t) {
+     int rr=row+t*16,cc=col+t*16;
+     a[lr+t*16][lc]=(rr<og && ka<K)?wt[(grp*og+rr)*K+ka]:0.f;
+     float v=0;
+     if(cc<spatial && kb<K) {
+       int ic=grp*cg+kb/(pc.kh*pc.kw),rem=kb%(pc.kh*pc.kw);
+       int ih=(cc/pc.wo)*pc.sh-pc.ph+(rem/pc.kw)*pc.dh;
+       int iw=(cc%pc.wo)*pc.sw-pc.pw+(rem%pc.kw)*pc.dw;
+       if(ih>=0 && ih<pc.h && iw>=0 && iw<pc.w)v=x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw];
+     }
+     b[lr][lc+t*16]=v;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   for(int t=0;t<16;++t) {
+     float a0=a[lr][t],a1=a[lr+16][t],b0=b[t][lc],b1=b[t][lc+16];
+     acc00+=a0*b0;acc01+=a0*b1;acc10+=a1*b0;acc11+=a1*b1;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ int base=(batch*pc.o+grp*og+row)*spatial+col;
+ if(row<og && col<spatial)y[base]=acc00;
+ if(row<og && col+16<spatial)y[base+16]=acc01;
+ if(row+16<og && col<spatial)y[base+16*spatial]=acc10;
+ if(row+16<og && col+16<spatial)y[base+16*spatial+16]=acc11;
 }
 
 kernel void convdw(device const float* x [[buffer(0)]],
@@ -1283,60 +1398,44 @@ void slice_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     (void)xs;
 }
 
-void cat_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
-               const void* options) {
-    Tensor& y = *out[0];
-    const int64_t dim = static_cast<const int64_t*>(options)[0];
-    int64_t offset = 0;
-    float* yp = (float*)mh(y) + y.storage_offset();
-    for (size_t i = 0; i < in.size(); ++i) {
-        const Tensor& x = *in[i];
-        const float* xp = (float*)mh(x) + x.storage_offset();
-        const int rank = (int)x.dim_count();
-        int64_t idx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int64_t* xs = x.strides();
-        const int64_t* ys = y.strides();
-        for (int64_t e = 0; e < x.numel(); ++e) {
-            int64_t so = 0, dof = offset * ys[dim];
-            for (int64_t d = 0; d < rank; ++d) {
-                so += idx[d] * xs[d];
-                dof += idx[d] * ys[d];
-            }
-            yp[dof] = xp[so];
-            for (int64_t d = rank - 1; d >= 0; --d) {
-                if (++idx[d] < x.size(d)) break;
-                idx[d] = 0;
-            }
-        }
-        offset += x.size(dim);
+namespace {
+// Continuous blocks use a linear GPU copy; arbitrary views use the shared stride kernel.
+void join_copy(const Tensor& x, Tensor& y, int dim, int64_t offset, bool stack) {
+    int rank=int(x.dim_count());
+    if(x.is_contiguous()) {
+        static id<MTLComputePipelineState> p=nil;
+        if(!p)p=device::pipeline(R"MSL(
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void joincopy(device const float* x [[buffer(0)]], device float* y [[buffer(1)]],
+            constant ulong* pc [[buffer(8)]], uint i [[thread_position_in_grid]]) {
+            if(i<pc[0])y[(ulong(i)/pc[1])*pc[2]+ulong(i)%pc[1]]=x[i];
+          }
+        )MSL","joincopy");
+        uint64_t block=1;
+        for(int d=dim+(stack?0:1);d<rank;++d)block*=x.size(d);
+        if(!stack)block*=x.size(dim);
+        if(!x.numel())return;
+        uint64_t row=stack?block*y.size(dim):uint64_t(y.strides()[dim])*y.size(dim);
+        uint64_t pc[3]={uint64_t(x.numel()),block,row};
+        auto dst=mbuf(y);dst.off+=offset*y.strides()[dim]*sizeof(float);
+        device::MBuf bufs[2]={mbuf(x),dst};
+        device::dispatch_bufs(p,bufs,2,pc,sizeof(pc),MTLSizeMake(rup(pc[0],256),1,1),MTLSizeMake(256,1,1));
+        return;
     }
+    long long ss[8]{},ds[8]{},sh[8]{};
+    for(int d=0;d<rank;++d){ss[d]=x.strides()[d];sh[d]=x.size(d);ds[d]=y.strides()[d+(stack && d>=dim)];}
+    strided_copy_raw_mt(gpu_handle(x),x.storage_offset()*sizeof(float),gpu_handle(y),
+        (y.storage_offset()+offset*y.strides()[dim])*sizeof(float),rank,ss,ds,sh,x.numel());
 }
-
-void stack_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
-                 const void* options) {
-    Tensor& y = *out[0];
-    const int64_t dim = static_cast<const int64_t*>(options)[0];
-    float* yp = (float*)mh(y) + y.storage_offset();
-    for (size_t i = 0; i < in.size(); ++i) {
-        const Tensor& x = *in[i];
-        const float* xp = (float*)mh(x) + x.storage_offset();
-        const int rank = (int)x.dim_count();
-        int64_t idx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int64_t* xs = x.strides();
-        const int64_t* ys = y.strides();
-        for (int64_t e = 0; e < x.numel(); ++e) {
-            int64_t so = 0, dof = (int64_t)i * ys[dim];
-            for (int64_t d = 0; d < rank; ++d) {
-                so += idx[d] * xs[d];
-                dof += idx[d] * ys[d < dim ? d : d + 1];
-            }
-            yp[dof] = xp[so];
-            for (int64_t d = rank - 1; d >= 0; --d) {
-                if (++idx[d] < x.size(d)) break;
-                idx[d] = 0;
-            }
-        }
-    }
+}
+void cat_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,const void* options) {
+    int dim=int(*static_cast<const int64_t*>(options));int64_t offset=0;
+    for(size_t i=0;i<in.size();++i){join_copy(*in[i],*out[0],dim,offset,false);offset+=in[i]->size(dim);}
+}
+void stack_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,const void* options) {
+    int dim=int(*static_cast<const int64_t*>(options));
+    for(size_t i=0;i<in.size();++i)join_copy(*in[i],*out[0],dim,int64_t(i),true);
 }
 
 void arange_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*> out,
@@ -1382,8 +1481,8 @@ void embedding_grad_metal(const Tensor& g, const Tensor& idx, Tensor& dw) {
                           MTLSizeMake(256, 1, 1));
 }
 
-void layer_norm_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
-                      const void* options) {
+static void layer_norm_impl(Span<const Tensor*> in, Span<Tensor*> out,
+                      const void* options, bool silu) {
     // options = LayerNormOptions{double eps; int64_t dim}
     struct LnOpts { double eps; int64_t dim; };
     const LnOpts* o = static_cast<const LnOpts*>(options);
@@ -1397,7 +1496,7 @@ void layer_norm_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         static id<MTLComputePipelineState> p = nil;
         if (!p) p = device::pipeline(kMslNorm, "lnrow");
         struct { int32_t r, dm, h, w; float eps, mom; int32_t tr; } pc{
-            (int32_t)rows, (int32_t)d, 0, 0, (float)o->eps, 0.f, 0};
+            (int32_t)rows, (int32_t)d, 0, 0, (float)o->eps, 0.f, silu ? 1 : 0};
         const device::MBuf bufs[6] = {mbuf(x), mbuf(*in[1]), mbuf(*in[2]),
                                       mbuf(x), mbuf(x), mbuf(*out[0])};
         device::dispatch_bufs_tg(p, bufs, 6, &pc, sizeof(pc),
@@ -1414,12 +1513,19 @@ void layer_norm_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     static id<MTLComputePipelineState> pg = nil;
     if (!pg) pg = device::pipeline(kMslNorm, "lngroup");
     struct { int32_t r, dm, h, w; float eps, mom; int32_t tr; } pc{
-        (int32_t)groups, (int32_t)D, 0, (int32_t)inner, (float)o->eps, 0.f, 0};
+        (int32_t)groups, (int32_t)D, 0, (int32_t)inner, (float)o->eps, 0.f, silu ? 1 : 0};
     const device::MBuf bufs[6] = {mbuf(x), mbuf(*in[1]), mbuf(*in[2]),
                                   mbuf(x), mbuf(x), mbuf(*out[0])};
     device::dispatch_bufs_tg(pg, bufs, 6, &pc, sizeof(pc),
                              MTLSizeMake((uint32_t)((groups+31)/32)*256, 1, 1),
                              MTLSizeMake(256, 1, 1), 256 * 4, 256 * 4);
+}
+
+void layer_norm_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void* o) {
+    layer_norm_impl(in,out,o,false);
+}
+void layer_norm_silu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void* o) {
+    layer_norm_impl(in,out,o,true);
 }
 
 void batch_norm2d_metal(KernelContext&, Span<const Tensor*> in,
@@ -1483,15 +1589,116 @@ ConvPcM conv_pcm(const Tensor& x, const Tensor& wt, const Tensor& y,
 }
 } // namespace
 
+namespace {
+enum class ConvRoute {Tiled,Mps,Simd,SimdNarrow};
+// Metadata-only plans; no weight identity assumptions or persistent activations.
+ConvRoute conv_route(const Tensor& x,const Tensor& w,const Tensor& y,const Conv2dOptions& o) {
+    const char* mode=std::getenv("ZNN_METAL_CONV");
+    int policy=!mode?0:std::strcmp(mode,"auto")==0?1:std::strcmp(mode,"simd")==0?2:
+        std::strcmp(mode,"simd_auto")==0?3:std::strcmp(mode,"hybrid")==0?4:
+        std::strcmp(mode,"hybrid_narrow")==0?5:0;
+    if(!policy)return ConvRoute::Tiled;
+    using Key=std::array<int64_t,20>;
+    Key key{};for(int i=0;i<4;++i){key[i]=x.size(i);key[4+i]=w.size(i);}
+    key[8]=y.size(2);key[9]=y.size(3);
+    for(int i=0;i<2;++i){key[10+i]=o.stride[i];key[12+i]=o.pad[i];key[14+i]=o.dilation[i];}
+    key[16]=o.groups;key[17]=policy;key[18]=x.is_contiguous();key[19]=w.is_contiguous();
+    struct Plan {Key key;ConvRoute route;};static std::list<Plan> cache;
+    for(auto i=cache.begin();i!=cache.end();++i)if(i->key==key){cache.splice(cache.begin(),cache,i);return cache.front().route;}
+    const int64_t cg=x.size(1)/o.groups,og=w.size(0)/o.groups,K=cg*w.size(2)*w.size(3),S=y.size(2)*y.size(3);
+    ConvRoute route=ConvRoute::Tiled;
+    if(key[18]&&key[19]&&cg>1&&og>=8&&S>0) {
+        const bool dense=og>=64&&K>=128&&S>=256;
+        if(policy==2 || (policy==3&&dense)) {
+            if(!device::supports_simd_matrix())throw std::runtime_error("znn: SIMD matrix mode requires Apple GPU family 7+");
+            route=ConvRoute::Simd;
+        } else if(policy>=4) {
+            // Keep pointwise GEMM and dense spatial MPS; SIMD is a spatial candidate only.
+            const bool spatial=w.size(2)>1 || w.size(3)>1;
+            if(dense)route=ConvRoute::Mps;
+            if(spatial && S>=256 && K>=16 && device::supports_simd_matrix()) {
+                if(og==16 || og==32)route=ConvRoute::Simd;
+                else if(policy==5 && og==8)route=ConvRoute::SimdNarrow;
+            }
+        } else if(policy==1&&dense)route=ConvRoute::Mps;
+    }
+    cache.push_front({key,route});if(cache.size()>256)cache.pop_back();return route;
+}
+void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,bool bias,bool silu,bool narrow) {
+    static id<MTLComputePipelineState> widePipeline=nil,narrowPipeline=nil;
+    auto& pipeline=narrow?narrowPipeline:widePipeline;
+    if(!pipeline)pipeline=device::pipeline(kMslConvSimd,narrow?"conv_simd_narrow":"conv_simd");
+    const int threads=narrow?32:128,rows=narrow?8:32;
+    if(pipeline.threadExecutionWidth!=32 || pipeline.maxTotalThreadsPerThreadgroup<threads)
+        throw std::runtime_error("znn: unsupported SIMD matrix execution width");
+    struct {ConvPcM conv;int32_t bias,act;} pc{conv_pcm(*in[0],*in[1],*out[0],o),bias?1:0,silu?1:0};
+    const device::MBuf bufs[4]={mbuf(*in[0]),mbuf(*in[1]),mbuf(bias?*in[2]:*in[0]),mbuf(*out[0])};
+    device::dispatch_bufs(pipeline,bufs,4,&pc,sizeof(pc),
+        MTLSizeMake((pc.conv.ho*pc.conv.wo+31)/32*threads,(pc.conv.o/pc.conv.g+rows-1)/rows,pc.conv.n*pc.conv.g),MTLSizeMake(threads,1,1));
+}
+}
+
 void conv2d_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
+    if(!out[0]->numel())return;
+    const ConvRoute route=conv_route(x,w,*out[0],*o);
+    if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow){simd_conv(in,out,*o,false,false,route==ConvRoute::SimdNarrow);return;}
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
         const int spatial=int(x.size(2)*x.size(3));
         gemm_run(w,x,*out[0],int(w.size(0)),spatial,int(x.size(1)),int(x.size(1)),spatial,0);
+        return;
+    }
+    const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
+    if((route==ConvRoute::Mps || (mps && std::strcmp(mps,"0")!=0)) && x.is_contiguous() && w.is_contiguous()
+       && x.size(1)/o->groups>1) {
+        const int cg=int(x.size(1)/o->groups),og=int(w.size(0)/o->groups);
+        const int K=cg*int(w.size(2)*w.size(3)),S=int(out[0]->size(2)*out[0]->size(3));
+        // At most 16 MiB per tile (or one K-vector for unusually large K).
+        const int tile=std::min(S,std::max(1,std::min(2048,4194304/(K+og))));
+        struct Workspace {void* p;~Workspace(){metal_backend::free(p);}} tmp{metal_backend::alloc(size_t(K+og)*tile*sizeof(float))};
+        if(!tmp.p)throw std::runtime_error("znn MPS convolution: workspace allocation failed");
+        static id<MTLComputePipelineState> columns=nil;
+        if(!columns)columns=device::pipeline(kMslConv,"conv_columns");
+        for(int n=0;n<x.size(0);++n)for(int g=0;g<o->groups;++g)for(int start=0;start<S;start+=tile) {
+            const int count=std::min(tile,S-start);
+            const int pc[17]={int(x.size(1)),int(x.size(2)),int(x.size(3)),int(w.size(2)),int(w.size(3)),cg,
+                int(out[0]->size(3)),count,start,int(o->stride[0]),int(o->stride[1]),int(o->pad[0]),int(o->pad[1]),
+                int(o->dilation[0]),int(o->dilation[1]),n,g};
+            device::MBuf scratch{device::buf_of(tmp.p),0};
+            const device::MBuf bufs[2]={mbuf(x),scratch};
+            device::dispatch_bufs(columns,bufs,2,pc,sizeof(pc),MTLSizeMake(rup(K*count,256),1,1),MTLSizeMake(256,1,1));
+            auto weights=mbuf(w),result=mbuf(*out[0]);
+            weights.off+=uint64_t(g)*og*K*sizeof(float);
+            result.off+=(uint64_t(n)*w.size(0)*S+uint64_t(g)*og*S+start)*sizeof(float);
+            device::MBuf tile_result{scratch.buf,uint64_t(K)*tile*sizeof(float)};
+            device::mps_gemm(weights,scratch,tile_result,og,count,K,K,count,count,false);
+            const long long ss[2]={count,1},ds[2]={S,1},shape[2]={og,count};
+            strided_copy_raw_mt(tmp.p,tile_result.off,gpu_handle(*out[0]),result.off,
+                                2,ss,ds,shape,static_cast<long long>(og)*count);
+        }
+        return;
+    }
+    // Depthwise/small groups retain direct convolution: channel tiling wastes lanes there.
+    if(w.size(0)/o->groups>=8 && !std::getenv("ZNN_METAL_DIRECT_CONV")) {
+        if(w.size(0)/o->groups==8 && !std::getenv("ZNN_METAL_NARROW_OFF")) {
+            static id<MTLComputePipelineState> narrow=nil;
+            if(!narrow)narrow=device::pipeline(kMslConv,"convtile_narrow");
+            ConvPcM pc=conv_pcm(x,w,*out[0],*o);
+            const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
+            device::dispatch_bufs(narrow,bufs,4,&pc,sizeof(pc),
+                MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,8),pc.n*pc.g),MTLSizeMake(16,8,1));
+            return;
+        }
+        static id<MTLComputePipelineState> tile=nil;
+        if(!tile)tile=device::pipeline(kMslConv,"convtile");
+        ConvPcM pc=conv_pcm(x,w,*out[0],*o);
+        const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
+        device::dispatch_bufs(tile,bufs,4,&pc,sizeof(pc),
+            MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,32)/2,pc.n*pc.g),MTLSizeMake(16,16,1));
         return;
     }
     static id<MTLComputePipelineState> p = nil;
@@ -1502,6 +1709,30 @@ void conv2d_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     device::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)out[0]->numel(), 256), 1, 1),
                           MTLSizeMake(256, 1, 1));
+}
+
+// Inference epilogue. SIMD path stores final values directly; vendor/tiled
+// paths reuse the sole output buffer and fuse bias+SiLU in one dispatch.
+void conv2d_fused_metal(KernelContext& ctx,Span<const Tensor*> in,Span<Tensor*> out,const void* options) {
+    const auto& o=*static_cast<const ConvFusedOptions*>(options);
+    const auto route=conv_route(*in[0],*in[1],*out[0],o.conv);
+    if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow) {
+        simd_conv(in,out,o.conv,o.bias,o.silu,route==ConvRoute::SimdNarrow);return;
+    }
+    conv2d_metal(ctx,in,out,&o.conv);
+    if(!out[0]->numel())return;
+    static id<MTLComputePipelineState> epilogue=nil;
+    if(!epilogue)epilogue=device::pipeline(R"MSL(
+      #include <metal_stdlib>
+      using namespace metal;
+      kernel void conv_epilogue(device float* y [[buffer(0)]],device const float* b [[buffer(1)]],
+        constant int* p [[buffer(8)]],uint i [[thread_position_in_grid]]) {
+        if(i>=uint(p[0]))return;float v=y[i]+(p[3]?b[(i/p[2])%p[1]]:0.f);
+        y[i]=p[4]?v/(1.f+exp(-v)):v;
+      })MSL","conv_epilogue");
+    const int pc[5]={int(out[0]->numel()),int(out[0]->size(1)),int(out[0]->size(2)*out[0]->size(3)),o.bias?1:0,o.silu?1:0};
+    const device::MBuf bufs[2]={mbuf(*out[0]),mbuf(o.bias?*in[2]:*out[0])};
+    device::dispatch_bufs(epilogue,bufs,2,pc,sizeof(pc),MTLSizeMake(rup(out[0]->numel(),256),1,1),MTLSizeMake(256,1,1));
 }
 
 void conv2d_grad_metal(const Tensor& x, const Tensor& w, const Tensor& g,

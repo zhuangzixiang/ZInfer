@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <memory>
+#include <mutex>
 
 namespace znn {
 
@@ -30,11 +31,12 @@ public:
     Storage* retain();
     void     release();            // 引用归零时释放内存并自毁
 
-    void*   data()   const { return data_; }
+    void*   data() const; // Materialize public row-major storage on first access.
     size_t  bytes()  const { return bytes_; }
     Device  device() const { return device_; }
 
 private:
+    friend struct CpuLayout;
     Storage(size_t bytes, Device device);
     ~Storage();
 
@@ -42,6 +44,9 @@ private:
     void*   data_;
     size_t  bytes_;
     Device  device_;
+    mutable std::recursive_mutex layout_mutex_;
+    mutable std::atomic<bool> nhwc_{false};
+    Shape layout_shape_;
 };
 
 // ============================================================ Tensor 内部

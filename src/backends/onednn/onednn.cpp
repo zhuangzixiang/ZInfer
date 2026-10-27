@@ -7,6 +7,9 @@
 // ============================================================================
 #include "backends/onednn/onednn.hpp"
 #include "dynlib.hpp"
+#include "cpu_memory.hpp"
+#include "cpu_layout.hpp"
+#include <atomic>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -41,7 +44,7 @@ struct Md {
     dnnl_memory_desc_t p = nullptr;
     ~Md() { if (p) dn::md_destroy(p); }
     // 连续 F32 张量 → 显式步长 md
-    bool from(const Tensor& t) {
+    bool from(const Tensor& t, bool nhwc=false) {
         if (!t.is_contiguous() || t.dtype() != DType::F32
             || t.dim_count() > kMaxDim || t.dim_count() == 0) {
             return false;
@@ -50,6 +53,10 @@ struct Md {
         for (int d = 0; d < (int)t.dim_count(); ++d) {
             dims[d] = (dnnl_dim_t)t.size(d);
             strides[d] = (dnnl_dim_t)t.strides()[d];
+        }
+        if(nhwc && t.dim_count()==4) {
+            strides[0]=dims[1]*dims[2]*dims[3];strides[1]=1;
+            strides[2]=dims[3]*dims[1];strides[3]=dims[1];
         }
         return dn::md_create(&p, (int)t.dim_count(), dims, dnnl_f32, strides)
             == dnnl_success;
@@ -68,8 +75,15 @@ struct Prim {
 
 struct Mem {
     dnnl_memory_t p = nullptr;
-    ~Mem() { if (p && dn::memory_destroy_ext) dn::memory_destroy_ext(p); }
+    void* owned=nullptr; size_t bytes=0;
+    ~Mem() {
+        if (p && dn::memory_destroy_ext) dn::memory_destroy_ext(p);
+        cpu_release(owned,bytes);
+    }
     bool wrap(const_dnnl_memory_desc_t md, dnnl_engine_t e, void* data) {
+        if(data==DNNL_MEMORY_ALLOCATE && dn::md_size) {
+            bytes=dn::md_size(md);owned=cpu_acquire(bytes);data=owned;
+        }
         return dn::memory_create(&p, md, e, data) == dnnl_success;
     }
 };
@@ -117,15 +131,16 @@ bool eltwise(Span<const Tensor*> in, Span<Tensor*> out, int alg,
     Stm stm;
     if (!eng.ok() || !stm.ok()) return false;
     Md src, dst;
-    if (!src.from(*in[0]) || !dst.from(*out[0])) return false;
+    const bool packed=CpuLayout::enabled() && CpuLayout::has(*in[0]);
+    if (!src.from(*in[0],packed) || !dst.from(*out[0],packed)) return false;
     Pd pd;
     if (dn::eltwise_pd(&pd.p, eng.p, dnnl_forward_inference,
                        (dnnl_alg_kind_t)alg, src.p, dst.p, alpha, beta, nullptr)
         != dnnl_success) {
         return false;
     }
-    return exec(eng.p, stm.p, pd.p, in[0]->data<float>(), nullptr,
-                out[0]->data<float>());
+    return exec(eng.p, stm.p, pd.p, packed?CpuLayout::read(*in[0]):in[0]->data<float>(), nullptr,
+                packed?CpuLayout::write(*out[0]):out[0]->data<float>());
 }
 
 // ---- 二元(4 算子; PyTorch 广播: 右对齐, 1 维步长 0) ----
@@ -236,6 +251,12 @@ bool gemm(const float* A, int lda, const float* B, int ldb,
 }
 
 namespace {
+// Budget only resident packed weights. Transient activations belong to the
+// shared CPU pool, never to an individual plan. Atomic credit spans all layers.
+std::atomic<size_t> packed_bytes{0};
+std::atomic<size_t> ordinary_hits{0},ordinary_misses{0},prepared_hits{0},prepared_misses{0};
+std::atomic<size_t> weight_reorders{0},activation_reorders{0};
+constexpr size_t packed_budget=size_t(64)*1024*1024;
 // Plans cache only layouts, primitives and bounded temporary memory. Current
 // weights are always reordered, so data() writes and optimizer updates are safe.
 struct ConvPlan {
@@ -244,19 +265,36 @@ struct ConvPlan {
     Mem xe,we,ye;
     bool scratch=false;
     bool direct_x=false, direct_w=false, direct_y=false;
+    bool retain_weights=false, weights_ready=false;
+    Mem packed_weights;
     size_t bytes=0;
+    size_t credit=0;
+    bool layout_y=false;
+    ~ConvPlan(){if(credit)packed_bytes.fetch_sub(credit);}
+    void prepare_weights() {
+        if(direct_w)return;
+        size_t old=packed_bytes.load();
+        while(bytes<=packed_budget-old) {
+            if(packed_bytes.compare_exchange_weak(old,old+bytes)) {
+                credit=bytes;retain_weights=true;return;
+            }
+        }
+    }
     bool init(const Tensor& x,const Tensor& w,const Tensor& y,const Conv2dOptions& o,
               const_dnnl_memory_desc_t xs,const_dnnl_memory_desc_t ws,const_dnnl_memory_desc_t ys) {
         Eng eng;Md xa,wa,ya;
+        layout_y=CpuLayout::enabled();
         dnnl_dim_t xd[4],yd[4],wd[5];for(int i=0;i<4;++i){xd[i]=x.size(i);yd[i]=y.size(i);}
         int rank=4;
         if(o.groups>1){rank=5;wd[0]=o.groups;wd[1]=w.size(0)/o.groups;for(int i=1;i<4;++i)wd[i+1]=w.size(i);}
         else for(int i=0;i<4;++i)wd[i]=w.size(i);
-        if(dn::md_tag(&xa.p,4,xd,dnnl_f32,dnnl_format_tag_any)!=dnnl_success
+        if(dn::md_tag(&xa.p,4,xd,dnnl_f32,layout_y?dnnl_nhwc:dnnl_format_tag_any)!=dnnl_success
            ||dn::md_tag(&wa.p,rank,wd,dnnl_f32,dnnl_format_tag_any)!=dnnl_success
            ||dn::md_tag(&ya.p,4,yd,dnnl_f32,dnnl_format_tag_any)!=dnnl_success)return false;
         dnnl_dim_t st[2]={o.stride[0],o.stride[1]},di[2]={o.dilation[0]-1,o.dilation[1]-1},pad[2]={o.pad[0],o.pad[1]};
-        if(dn::conv_pd(&pd.p,eng.p,dnnl_forward_inference,dnnl_convolution_direct,xa.p,wa.p,nullptr,ya.p,st,di,pad,pad,nullptr)!=dnnl_success)return false;
+        layout_y=CpuLayout::enabled();
+        if(dn::conv_pd(&pd.p,eng.p,dnnl_forward_inference,dnnl_convolution_direct,
+            xa.p,wa.p,nullptr,layout_y?ys:ya.p,st,di,pad,pad,nullptr)!=dnnl_success)return false;
         auto query=[&](int arg){return dn::pd_query_md(pd.p,dnnl_query_exec_arg_md,arg);};
         auto ix=query(DNNL_ARG_SRC),iw=query(DNNL_ARG_WEIGHTS),iy=query(DNNL_ARG_DST);
         // Only exact descriptor equality permits aliasing. Missing optional
@@ -267,8 +305,8 @@ struct ConvPlan {
             direct_y = dn::md_equal(ys, iy) != 0;
         }
         auto sd=dn::pd_query_md(pd.p,dnnl_query_scratchpad_md,0);scratch=sd!=nullptr;
-        bytes=dn::md_size(ix)+dn::md_size(iw)+dn::md_size(iy)+(sd?dn::md_size(sd):0);
-        if(!xe.wrap(xs,eng.p,x.data<float>())||!we.wrap(ws,eng.p,w.data<float>())||!ye.wrap(ys,eng.p,y.data<float>()))return false;
+        bytes=direct_w?0:dn::md_size(iw);
+        if(!xe.wrap(xs,eng.p,CpuLayout::read(x))||!we.wrap(ws,eng.p,w.data<float>())||!ye.wrap(ys,eng.p,y.data<float>()))return false;
         auto reorder=[&](const_dnnl_memory_desc_t from,const_dnnl_memory_desc_t to,Prim& r){
             Pd rp;return dn::reorder_pd(&rp.p,from,eng.p,to,eng.p,nullptr)==dnnl_success
                         &&dn::primitive_create(&r.p,rp.p)==dnnl_success;
@@ -283,54 +321,104 @@ struct ConvPlan {
         // Retain execution objects, not every layer's full activation buffers.
         // The latter increased process memory by hundreds of MB for ~1% gain.
         Eng eng;Mem xm,wm,ym,sp;
+        Mem& weights = retain_weights ? packed_weights : wm;
         auto query=[&](int arg){return dn::pd_query_md(pd.p,dnnl_query_exec_arg_md,arg);};
         auto sd=dn::pd_query_md(pd.p,dnnl_query_scratchpad_md,0);
         if((!direct_x && !xm.wrap(query(DNNL_ARG_SRC),eng.p,DNNL_MEMORY_ALLOCATE))
-           ||(!direct_w && !wm.wrap(query(DNNL_ARG_WEIGHTS),eng.p,DNNL_MEMORY_ALLOCATE))
+           ||(!direct_w && !weights.p && !weights.wrap(query(DNNL_ARG_WEIGHTS),eng.p,DNNL_MEMORY_ALLOCATE))
            ||(!direct_y && !ym.wrap(query(DNNL_ARG_DST),eng.p,DNNL_MEMORY_ALLOCATE))
            ||(sd&&!sp.wrap(sd,eng.p,DNNL_MEMORY_ALLOCATE)))return false;
-        if(dn::memory_set_handle(xe.p,x.data<float>())!=dnnl_success
+        if(dn::memory_set_handle(xe.p,CpuLayout::read(x))!=dnnl_success
            ||dn::memory_set_handle(we.p,w.data<float>())!=dnnl_success
-           ||dn::memory_set_handle(ye.p,y.data<float>())!=dnnl_success)return false;
+           ||dn::memory_set_handle(ye.p,layout_y?CpuLayout::write(y):y.data<float>())!=dnnl_success)return false;
         auto reorder=[&](Prim& p,Mem& from,Mem& to){
             dnnl_exec_arg_t args[2]={{DNNL_ARG_FROM,from.p},{DNNL_ARG_TO,to.p}};
             return dn::execute(p.p,stm.p,2,args)==dnnl_success && dn::stream_wait(stm.p)==dnnl_success;
         };
-        if((!direct_x && !reorder(rx,xe,xm)) || (!direct_w && !reorder(rw,we,wm)))return false;
+        if(!direct_x){if(!reorder(rx,xe,xm))return false;++activation_reorders;}
+        if(!direct_w && (!retain_weights || !weights_ready)) {
+            if(!reorder(rw,we,weights))return false;
+            ++weight_reorders;
+            weights_ready=true;
+        }
         dnnl_exec_arg_t args[4]={{DNNL_ARG_SRC,direct_x ? xe.p : xm.p},
-            {DNNL_ARG_WEIGHTS,direct_w ? we.p : wm.p},
+            {DNNL_ARG_WEIGHTS,direct_w ? we.p : weights.p},
             {DNNL_ARG_DST,direct_y ? ye.p : ym.p},{DNNL_ARG_SCRATCHPAD,sp.p}};
         if(dn::execute(primitive.p,stm.p,scratch?4:3,args)!=dnnl_success||dn::stream_wait(stm.p)!=dnnl_success)return false;
-        return direct_y || reorder(ry,ym,ye);
+        if(direct_y)return true;
+        if(!reorder(ry,ym,ye))return false;
+        ++activation_reorders;return true;
     }
 };
 bool conv_layout(const Tensor& x,const Tensor& w,Tensor& y,const Conv2dOptions& o,
                  const_dnnl_memory_desc_t xs,const_dnnl_memory_desc_t ws,const_dnnl_memory_desc_t ys) {
     if(!dn::md_tag || !dn::reorder_pd || !dn::md_size || !dn::memory_set_handle || dn::family_off("conv_layout"))return false;
     struct Entry {std::vector<int64_t> key;std::unique_ptr<ConvPlan> plan;};
-    struct Cache {std::list<Entry> lru;size_t bytes=0;};
+    struct Cache {std::list<Entry> lru;};
     thread_local Cache cache;
     std::vector<int64_t> key;
     for(int i=0;i<4;++i){key.push_back(x.size(i));key.push_back(w.size(i));key.push_back(y.size(i));}
     for(int i=0;i<2;++i){key.push_back(o.stride[i]);key.push_back(o.pad[i]);key.push_back(o.dilation[i]);}key.push_back(o.groups);
+    key.push_back(CpuLayout::has(x));key.push_back(CpuLayout::enabled());
     if(!dn::family_off("conv_cache"))for(auto it=cache.lru.begin();it!=cache.lru.end();++it)if(it->key==key){
-        cache.lru.splice(cache.lru.begin(),cache.lru,it);return cache.lru.front().plan->run(x,w,y);
+        ++ordinary_hits;cache.lru.splice(cache.lru.begin(),cache.lru,it);return cache.lru.front().plan->run(x,w,y);
     }
+    ++ordinary_misses;
     auto plan=std::make_unique<ConvPlan>();if(!plan->init(x,w,y,o,xs,ws,ys))return false;
-    constexpr size_t budget=size_t(256)*1024*1024;
-    if(dn::family_off("conv_cache") || plan->bytes>budget)return plan->run(x,w,y);
-    while(!cache.lru.empty() && (cache.bytes+plan->bytes>budget || cache.lru.size()>=128)){
-        cache.bytes-=cache.lru.back().plan->bytes;cache.lru.pop_back();
-    }
-    cache.bytes+=plan->bytes;cache.lru.push_front({std::move(key),std::move(plan)});
+    // No resident tensor buffers in ordinary plans. Bound metadata by count;
+    // oneDNN's own primitive/JIT cache has its separate library capacity.
+    if(dn::family_off("conv_cache"))return plan->run(x,w,y);
+    if(cache.lru.size()>=256)cache.lru.pop_back();
+    cache.lru.push_front({std::move(key),std::move(plan)});
     return cache.lru.front().plan->run(x,w,y);
 }
 }
 
+// Six scales can coexist (e.g. three detection heads at two input resolutions).
+// Per-owner LRU bounds metadata; packed weight credit is process-wide.
+struct PreparedConv2d::Impl {
+    struct Entry {std::vector<int64_t> key;std::unique_ptr<ConvPlan> plan;};
+    std::list<Entry> lru;
+};
+PreparedConv2d::PreparedConv2d() : impl_(new Impl) {}
+PreparedConv2d::~PreparedConv2d() = default;
+bool PreparedConv2d::run(const Tensor& x, const Tensor& w, Tensor& y,
+                         const Conv2dOptions& o, const_dnnl_memory_desc_t xs,
+                         const_dnnl_memory_desc_t ws, const_dnnl_memory_desc_t ys) {
+    if(!dn::md_tag || !dn::reorder_pd || !dn::md_size || !dn::memory_set_handle
+       || dn::family_off("conv_layout") || dn::family_off("conv_prepack"))return false;
+    std::vector<int64_t> key;
+    for(int i=0;i<4;++i){key.push_back(x.size(i));key.push_back(w.size(i));key.push_back(y.size(i));}
+    for(int i=0;i<2;++i){key.push_back(o.stride[i]);key.push_back(o.pad[i]);key.push_back(o.dilation[i]);}
+    key.push_back(o.groups);
+    key.push_back(CpuLayout::has(x));key.push_back(CpuLayout::enabled());
+    for(auto it=impl_->lru.begin();it!=impl_->lru.end();++it)if(it->key==key) {
+        ++prepared_hits;
+        impl_->lru.splice(impl_->lru.begin(),impl_->lru,it);
+        if(impl_->lru.front().plan->run(x,w,y))return true;
+        impl_->lru.pop_front();return false;
+    }
+    ++prepared_misses;
+    auto plan=std::make_unique<ConvPlan>();
+    if(!plan->init(x,w,y,o,xs,ws,ys))return false;
+    if(impl_->lru.size()>=8)impl_->lru.pop_back();
+    plan->prepare_weights();
+    if(plan->run(x,w,y)) {
+        impl_->lru.push_front({std::move(key),std::move(plan)});return true;
+    }
+    return false;
+}
+
+CpuPlanStats plan_stats() {
+    return {ordinary_hits.load(),ordinary_misses.load(),prepared_hits.load(),prepared_misses.load(),
+        packed_bytes.load(),weight_reorders.load(),activation_reorders.load()};
+}
+
 // ---- 卷积: 外部 NCHW/OIHW，内部布局由 oneDNN 选择 ----
 bool conv2d(const Tensor& x, const Tensor& w, Tensor& y,
-            const Conv2dOptions& o) {
+            const Conv2dOptions& o, PreparedConv2d* prepared) {
     if (dn::family_off("conv") || !dn::available_onednn()) return false;
+    if (CpuLayout::depthwise(x,w,y,o)) return true;
     if (x.dim_count() != 4 || w.dim_count() != 4
         || o.dilation[0] != 1 || o.dilation[1] != 1) {
         return false;
@@ -339,7 +427,11 @@ bool conv2d(const Tensor& x, const Tensor& w, Tensor& y,
     Stm stm;
     if (!eng.ok() || !stm.ok()) return false;
     Md ms, mw, md;
-    if (!ms.from(x) || !md.from(y)) return false;
+    // Weights may alias an activation. Materialize them before choosing the
+    // source descriptor, otherwise exposing w.data() could invalidate x's tag.
+    w.data<float>();
+    if(!CpuLayout::enabled())x.data<float>();
+    if (!ms.from(x,CpuLayout::has(x)) || !md.from(y,CpuLayout::enabled())) return false;
     if (o.groups > 1) {
         if (!w.is_contiguous()) return false;
         const dnnl_dim_t dims[5] = {o.groups, w.size(0)/o.groups, w.size(1), w.size(2), w.size(3)};
@@ -347,15 +439,20 @@ bool conv2d(const Tensor& x, const Tensor& w, Tensor& y,
         for (int i=3;i>=0;--i) strides[i]=strides[i+1]*dims[i+1];
         if (dn::md_create(&mw.p,5,dims,dnnl_f32,strides)!=dnnl_success) return false;
     } else if (!mw.from(w)) return false;
+    if(prepared && prepared->run(x,w,y,o,ms.p,mw.p,md.p))return true;
     if(conv_layout(x,w,y,o,ms.p,mw.p,md.p))return true;
+    // Plain fallback must use descriptors matching public materialized data.
+    x.data<float>();y.data<float>();
+    Md plain_src,plain_dst;
+    if(!plain_src.from(x)||!plain_dst.from(y))return false;
     const dnnl_dim_t st[2] = {(dnnl_dim_t)o.stride[0], (dnnl_dim_t)o.stride[1]};
     const dnnl_dim_t di[2] = {0, 0};
     const dnnl_dim_t pl[2] = {(dnnl_dim_t)o.pad[0], (dnnl_dim_t)o.pad[1]};
     const dnnl_dim_t pr[2] = {(dnnl_dim_t)o.pad[0], (dnnl_dim_t)o.pad[1]};
     Pd pd;
     if (dn::conv_pd(&pd.p, eng.p, dnnl_forward_inference,
-                    (dnnl_alg_kind_t)dnnl_convolution_direct, ms.p, mw.p,
-                    nullptr, md.p, st, di, pl, pr, nullptr) != dnnl_success) {
+                    (dnnl_alg_kind_t)dnnl_convolution_direct, plain_src.p, mw.p,
+                    nullptr, plain_dst.p, st, di, pl, pr, nullptr) != dnnl_success) {
         return false;
     }
     return exec(eng.p, stm.p, pd.p, x.data<float>(), w.data<float>(),
@@ -371,7 +468,8 @@ bool pool2d(const Tensor& x, Tensor& y, Shape kernel, const Pool2dOptions& o,
     Stm stm;
     if (!eng.ok() || !stm.ok()) return false;
     Md ms, md;
-    if (!ms.from(x) || !md.from(y)) return false;
+    const bool layout=CpuLayout::enabled() && CpuLayout::has(x);
+    if (!ms.from(x,layout) || !md.from(y,layout)) return false;
     const dnnl_dim_t st[2] = {(dnnl_dim_t)o.stride[0], (dnnl_dim_t)o.stride[1]};
     const dnnl_dim_t ks[2] = {(dnnl_dim_t)kernel[0], (dnnl_dim_t)kernel[1]};
     const dnnl_dim_t di[2] = {0, 0};
@@ -384,7 +482,8 @@ bool pool2d(const Tensor& x, Tensor& y, Shape kernel, const Pool2dOptions& o,
                     ms.p, md.p, st, ks, di, pl, pr, nullptr) != dnnl_success) {
         return false;
     }
-    return exec(eng.p, stm.p, pd.p, x.data<float>(), nullptr, y.data<float>());
+    return exec(eng.p, stm.p, pd.p, layout?CpuLayout::read(x):x.data<float>(), nullptr,
+                layout?CpuLayout::write(y):y.data<float>());
 }
 
 // ---- 层归一(末维, affine 权重) ----

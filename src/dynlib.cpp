@@ -5,6 +5,7 @@
 #include "dynlib.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 #ifdef _WIN32
   #include <windows.h>
@@ -146,7 +147,11 @@ bool available_onednn() {
         HMODULE h = LoadLibraryA("dnnl.dll");
         if (!h) h = LoadLibraryA("dnnl_v3.13.dll");
         #else
-        void* h = dlopen("libdnnl.so.3", RTLD_LAZY);
+        const char* explicit_path=std::getenv("ZNN_ONEDNN_LIBRARY");
+        void* h = explicit_path && *explicit_path ? dlopen(explicit_path, RTLD_NOW) : nullptr;
+        if(explicit_path && *explicit_path && !h)
+            std::fprintf(stderr,"[znn oneDNN] cannot load %s: %s\n",explicit_path,dlerror());
+        if (!h) h = dlopen("libdnnl.so.3", RTLD_LAZY);
         if (!h) h = dlopen("libdnnl.so", RTLD_LAZY);
         if (!h) h = dlopen("libdnnl.3.dylib", RTLD_LAZY);   // macOS(homebrew: lib/libdnnl.3.dylib)
         if (!h) h = dlopen("/opt/homebrew/lib/libdnnl.3.dylib", RTLD_LAZY);
@@ -194,6 +199,19 @@ bool available_onednn() {
                 }
             }
         }
+        if(std::getenv("ZNN_ONEDNN_DIAGNOSTICS"))
+            std::fprintf(stderr,"[znn oneDNN] library=%s symbols=%s engine=%s available=%d\n",
+                h ? "loaded" : "missing", (engine_create && stream_create && execute && sgemm && eltwise_pd && conv_pd && md_create && memory_create) ? "ok" : "missing",
+                cached_engine ? "created" : "unavailable", int(ok));
+        #ifndef _WIN32
+        if(std::getenv("ZNN_ONEDNN_DIAGNOSTICS") && engine_create) {
+            Dl_info info{};
+            if(dladdr(reinterpret_cast<void*>(engine_create), &info))
+                std::fprintf(stderr,"[znn oneDNN] actual_loaded_library=%s requested=%s\n",
+                    info.dli_fname ? info.dli_fname : "unknown",
+                    std::getenv("ZNN_ONEDNN_LIBRARY") ? std::getenv("ZNN_ONEDNN_LIBRARY") : "automatic");
+        }
+        #endif
         done = true;
     }
     return ok;

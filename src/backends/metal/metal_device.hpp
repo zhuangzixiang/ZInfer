@@ -14,12 +14,16 @@ namespace znn {
 namespace metal_backend {
 namespace device {
 
+bool supports_simd_matrix();
 id<MTLBuffer> buf_of(void* p);                        // Storage 句柄 → MTLBuffer
 void* mapped_of(void* p);                            // 句柄 → 共享内存映射指针
 id<MTLComputePipelineState> pipeline(const char* msl, // MSL 源码运行时编译
                                      const char* name);
 // 句柄+字节偏移成对(视图); 偏移在 setBuffer 折叠, 句柄永不算术
 struct MBuf { id<MTLBuffer> buf; uint64_t off; };
+
+// MPS uses the same pending command buffer and buffer lifetime tracking.
+void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,bool transpose_b);
 
 // grid=总线程数, tg=每线程组线程数(dispatchThreads 语义); 绑定 0/1/2=a/b/y,
 // push 常量走 buffer(3); config 可追加设置(无则传 nil)

@@ -9,12 +9,383 @@
 #include <filesystem>
 #include <chrono>
 #include <memory>
+#include <thread>
+#include <atomic>
 
 using namespace znn;
 using ztestkit::back;
 using ztestkit::check;
 using ztestkit::max_diff;
 using ztestkit::on;
+
+ZTK_CASE(channel_scale_and_join, true) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(true);
+    auto x=Tensor::randn({2,17,7,11},1201);
+    for(int batch:{1,2}) {
+        auto scales=Tensor::randn({batch,17,1,1},1202);
+        auto ref=Tensor::empty(x.shape());
+        for(int n=0;n<2;++n)for(int c=0;c<17;++c)for(int i=0;i<77;++i)
+            ref.data<float>()[(n*17+c)*77+i]=x.data<float>()[(n*17+c)*77+i]*scales.data<float>()[(batch==1?0:n)*17+c];
+        auto xd=on(ztk_dev,x),bd=on(ztk_dev,scales);xd.requires_grad(true);bd.requires_grad(true);
+        auto y=Tensor::mul(xd,bd);
+        check(max_diff(ref,back(y))<1e-6f,"channel scale manual forward");
+        check(max_diff(ref,back(Tensor::mul(bd,xd)))<1e-6f,"channel scale swapped inputs");
+        while(y.dim_count())y=Tensor::sum(y,0);y.backward();
+        auto gb=back(bd.grad());bool ok=true;
+        for(int n=0;n<batch;++n)for(int c=0;c<17;++c){float sum=0;
+            for(int bn=0;bn<2;++bn)if(batch==1||bn==n)for(int i=0;i<77;++i)sum+=x.data<float>()[(bn*17+c)*77+i];
+            ok=ok&&std::abs(gb.data<float>()[n*17+c]-sum)<1e-4f;}
+        check(ok,"channel broadcast gradient reduction");
+    }
+    Runtime::set_grad_enabled(false);
+    for(int axis=0;axis<4;++axis) {
+        auto a=x.slice(axis,1,x.size(axis));
+        auto ad=on(ztk_dev,x).slice(axis,1,x.size(axis));
+        check(max_diff(Tensor::cat({a,a},axis),back(Tensor::cat({ad,ad},axis)))==0,"cat offset/strided axis");
+        check(max_diff(Tensor::cat({x,x},axis),back(Tensor::cat({on(ztk_dev,x),on(ztk_dev,x)},axis)))==0,"cat contiguous axis");
+    }
+    for(int axis=0;axis<=4;++axis) {
+        auto view=x.transpose(2,3),vd=on(ztk_dev,x).transpose(2,3);
+        check(max_diff(Tensor::stack({view,view},axis),back(Tensor::stack({vd,vd},axis)))==0,"stack strided axis");
+        check(max_diff(Tensor::stack({x,x},axis),back(Tensor::stack({on(ztk_dev,x),on(ztk_dev,x)},axis)))==0,"stack contiguous axis");
+    }
+}
+
+// Independent scalar oracle: CPU-vs-CPU parity cannot validate a broken CPU library.
+ZTK_CASE(activation_scalar_oracle, false) {
+    auto x=Tensor::empty({91});
+    for(int i=0;i<91;++i)x.data<float>()[i]=float(i-45)/10.f;
+    using Unary=Tensor(*)(const Tensor&);
+    const Unary functions[]={Tensor::exp,Activator::sigmoid,Activator::tanh,
+        Activator::silu,Activator::gelu};
+    const char* names[]={"exp","sigmoid","tanh","silu","gelu"};
+    auto xd=on(ztk_dev,x);
+    for(int op=0;op<5;++op) {
+        auto y=back(functions[op](xd));bool ok=true;double worst=0;int wi=0;
+        auto ref=[op](double v) {
+            if(op==0)return std::exp(v);
+            if(op==1)return 1./(1.+std::exp(-v));
+            if(op==2)return std::tanh(v);
+            if(op==3)return v/(1.+std::exp(-v));
+            return .5*v*(1.+std::tanh(.7978845608028654*(v+.044715*v*v*v)));
+        };
+        for(int i=0;i<91;++i) {
+            double expected=ref(x.data<float>()[i]), actual=y.data<float>()[i];
+            double error=std::abs(actual-expected);
+            ok=ok && std::isfinite(actual) && error<=1e-5*(1.+std::abs(expected));
+            if(error>worst){worst=error;wi=i;}
+        }
+        if(!ok)std::printf("\n    ORACLE %s x=%.9g expected=%.9g actual=%.9g max_abs=%.9g\n",
+            names[op],x.data<float>()[wi],ref(x.data<float>()[wi]),y.data<float>()[wi],worst);
+        check(ok,std::string(names[op])+" independent scalar reference");
+    }
+    auto y=back(Activator::softmax(xd));double total=0;
+    for(int i=0;i<91;++i)total+=std::exp(double(x.data<float>()[i])-4.5);
+    bool ok=true;
+    for(int i=0;i<91;++i) {
+        double expected=std::exp(double(x.data<float>()[i])-4.5)/total;
+        ok=ok && std::isfinite(y.data<float>()[i]) && std::abs(y.data<float>()[i]-expected)<1e-5;
+    }
+    check(ok,"softmax independent scalar reference");
+}
+
+ZTK_CASE(convolution_plan_mutation, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    Conv2dOptions o;o.pad={1,1};
+    for(int spatial:{17,19,17}) {
+        auto x=Tensor::randn({3,16,spatial,19},1931);
+        auto w=Tensor::randn({65,16,3,3},1932);
+        // Slice after upload so kernels must preserve nonzero byte offsets.
+        auto xd=on(ztk_dev,x).slice(0,1,3),wd=on(ztk_dev,w).slice(0,1,65);
+        auto expected=Tensor::conv2d(x.slice(0,1,3),w.slice(0,1,65),o);
+        check(max_diff(back(Tensor::conv2d(xd,wd,o)),expected)<3e-4,"conv plan layout/offset/shape cache parity");
+        auto zero=on(ztk_dev,Tensor::zeros({64,16,3,3}));
+        check(max_diff(back(Tensor::conv2d(xd,zero,o)),Tensor::zeros(expected.shape()))<1e-7,
+              "cached convolution plan must not retain previous weights");
+    }
+}
+
+ZTK_CASE(convolution_fused_epilogue, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    for(int channels:{8,17,64})for(bool bias:{false,true}) {
+        LayerParam p;p.in=6;p.out=channels;p.kernel={3,3};p.bias=bias;p.conv.pad={1,1};
+        std::unique_ptr<Layer,decltype(&Layer::destroy)> layer(Layer::create(LayerType::Conv2d,p),Layer::destroy);
+        auto x=Tensor::randn({2,6,9,35},1920);
+        Runtime::set_grad_enabled(true);
+        auto expected=Activator::silu(layer->forward(x)).detach();
+        Runtime::set_grad_enabled(false);
+        auto actual=layer->forward_silu(on(ztk_dev,x));
+        check(max_diff(back(actual),expected)<3e-5,"conv bias SiLU fused inference parity");
+        layer->prepare_inference(true);
+        check(max_diff(back(layer->forward_silu(on(ztk_dev,x))),expected)<3e-5,"prepared fused epilogue parity");
+        layer->train(true);Runtime::set_grad_enabled(true);
+        auto a=on(ztk_dev,x);a.requires_grad(true);
+        auto b=on(ztk_dev,x);b.requires_grad(true);
+        auto ya=layer->forward_silu(a),yb=Activator::silu(layer->forward(b));
+        while(ya.dim_count()){ya=Tensor::sum(ya,0);yb=Tensor::sum(yb,0);}
+        ya.backward();yb.backward();
+        check(max_diff(back(a.grad()),back(b.grad()))<3e-5,"fused entry restores training graph gradients");
+    }
+}
+
+ZTK_CASE(matrix_library_boundaries, false) {
+    for(int m:{1,7,17})for(int n:{3,16,33})for(int k:{15,33}) {
+        auto a=Tensor::randn({m+2,k},1910).slice(0,1,m+1);
+        auto b=Tensor::randn({k,n},1911);
+        auto expected=Tensor::matmul(a,b);
+        check(max_diff(back(Tensor::matmul(on(ztk_dev,a),on(ztk_dev,b))),expected)<5e-5,
+              "GEMM rectangular tails and source offset");
+    }
+    // More than 2048 spatial values: exercises the MPS convolution tile tail.
+    auto x=Tensor::randn({2,6,17,127},1912),w=Tensor::randn({10,3,3,3},1913);
+    Conv2dOptions o;o.groups=2;o.pad={1,1};
+    check(max_diff(back(Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,w),o)),Tensor::conv2d(x,w,o))<2e-4,
+          "convolution spatial tile tail and group/batch offsets");
+}
+
+ZTK_CASE(convolution_tile_boundaries, false) {
+    for(int channels : {8,10,16,34}) for(int groups : {1,2}) for(int stride : {1,2}) for(int dilation : {1,2}) {
+        auto x=Tensor::randn({2,6,11,13},901);
+        auto w=Tensor::randn({channels,6/groups,3,3},902);
+        Conv2dOptions o; o.groups=groups; o.pad={2,2};
+        o.stride={stride,stride};o.dilation={dilation,dilation};
+        auto expected=Tensor::conv2d(x,w,o);
+        auto actual=back(Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,w),o));
+        check(max_diff(expected,actual)<2e-4f,"convolution tiles: batch/group/stride/dilation/tail");
+    }
+}
+
+// Spatial extent deliberately crosses hybrid routing threshold and tile tails.
+ZTK_CASE(convolution_hybrid_boundaries, false) {
+    for(int channels : {8,16,32,64}) for(int groups : {1,2}) for(int stride : {1,2}) {
+        auto x=Tensor::randn({2,6,37,39},921);
+        auto w=Tensor::randn({channels,6/groups,3,3},922);
+        Conv2dOptions o;o.groups=groups;o.pad={2,2};o.dilation={2,2};o.stride={stride,stride};
+        auto expected=Tensor::conv2d(x,w,o);
+        auto actual=back(Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,w),o));
+        check(max_diff(expected,actual)<3e-4f,"hybrid spatial convolution: group/batch/K/spatial tails");
+    }
+}
+
+ZTK_CASE(fused_norm_axes, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    for(int axis : {1,3}) {
+        auto x=Tensor::randn({2,17,5,19},903);
+        LayerParam p;p.normalized_dim=x.size(axis);p.norm_dim=axis;p.eps=1e-3;
+        std::unique_ptr<Layer,decltype(&Layer::destroy)> ln(Layer::create(LayerType::LayerNorm,p),Layer::destroy);
+        auto expected=Activator::silu(ln->forward(x));
+        auto actual=back(ln->forward_silu(on(ztk_dev,x)));
+        check(max_diff(expected,actual)<3e-5f,"fused normalization spatial/last axis tail parity");
+    }
+}
+
+// 每个规约输出需要完整线程组；输出数量跨越线程组边界时也必须全部写入。
+// 使用解析结果，避免 CPU 与设备同时出错而相互掩盖。
+ZTK_CASE(reduction_group_boundaries, false) {
+    for (int columns : {1, 2, 31, 255, 256, 257, 511, 513}) {
+        auto x = on(ztk_dev, Tensor::full({7, columns}, 3.f));
+        auto sum = back(Tensor::sum(x, 0));
+        auto mean = back(Tensor::mean(x, 0));
+        auto probabilities = back(Activator::softmax(x, 0));
+        const std::string suffix = " outputs=" + std::to_string(columns);
+        check(max_diff(sum, Tensor::full(sum.shape(), 21.f)) < 1e-5f,
+              "sum writes every output" + suffix);
+        check(max_diff(mean, Tensor::full(mean.shape(), 3.f)) < 1e-5f,
+              "mean writes every output" + suffix);
+        check(max_diff(probabilities, Tensor::full(x.shape(), 1.f / 7.f)) < 1e-5f,
+              "non-last softmax writes every output" + suffix);
+    }
+}
+
+ZTK_CASE(cpu_buffer_lifetime, false) {
+    const size_t old=Runtime::cpu_memory_stats().budget_bytes;
+    Runtime::set_cpu_memory_budget(1024*1024);Runtime::trim_cpu_memory();
+    const auto before=Runtime::cpu_memory_stats();
+    Tensor alias;
+    {
+        auto t=Tensor::full({65536},7.);alias=t.slice(0,12,24);
+        t=Tensor{};
+        auto other=Tensor::zeros({65536});
+        check(alias.data<float>()[0]==7.f,"live view prevents buffer reuse");
+    }
+    alias=Tensor{};
+    {auto t=Tensor::zeros({65536});check(t.data<float>()[123]==0.f,"reused buffer explicitly initialized");}
+    auto after=Runtime::cpu_memory_stats();
+    check(after.reuse_count>before.reuse_count,"CPU storage reuses released blocks");
+    check(after.cached_bytes<=after.budget_bytes,"global idle memory respects budget");
+    Runtime::trim_cpu_memory();
+    check(Runtime::cpu_memory_stats().cached_bytes==0,"explicit trim releases idle blocks");
+    Runtime::set_cpu_memory_budget(old);
+}
+
+ZTK_CASE(depthwise_layout_boundaries, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    for(int C:{7,33})for(int stride:{1,2})for(int dilation:{1,2}) {
+        const int N=2,H=13,W=17,K=7;
+        auto x=Tensor::randn({N,C,H,W},1901),w=Tensor::randn({C,1,K,K},1902);
+        auto identity=Tensor::zeros({C,C,1,1});
+        for(int c=0;c<C;++c)identity.data<float>()[c*C+c]=1;
+        auto packed=Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,identity));
+        Conv2dOptions o;o.groups=C;o.pad={3,3};o.stride={stride,stride};o.dilation={dilation,dilation};
+        auto y=Tensor::conv2d(packed,on(ztk_dev,w),o);
+        auto ref=Tensor::zeros(y.shape());
+        const float* xp=x.data<float>();const float* wp=w.data<float>();float* rp=ref.data<float>();
+        const int HO=int(y.size(2)),WO=int(y.size(3));
+        for(int n=0;n<N;++n)for(int c=0;c<C;++c)for(int h=0;h<HO;++h)for(int v=0;v<WO;++v) {
+            float sum=0;
+            for(int kh=0;kh<K;++kh)for(int kw=0;kw<K;++kw) {
+                const int ih=h*stride-3+kh*dilation,iw=v*stride-3+kw*dilation;
+                if(ih>=0&&ih<H&&iw>=0&&iw<W)sum+=xp[((n*C+c)*H+ih)*W+iw]*wp[(c*K+kh)*K+kw];
+            }
+            rp[((n*C+c)*HO+h)*WO+v]=sum;
+        }
+        check(max_diff(back(y),ref)<3e-5,"depthwise NHWC channel tail/stride/dilation manual oracle");
+        // A fresh packed tensor is required: back(y) may materialize its input.
+        auto fresh=Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,identity));
+        Pool2dOptions pool;pool.stride={2,2};pool.pad={1,1};
+        Runtime::set_grad_enabled(true);
+        auto expected=Tensor::avg_pool2d(x,{3,3},pool);
+        Runtime::set_grad_enabled(false);
+        check(max_diff(back(Tensor::avg_pool2d(fresh,{3,3},pool)),expected)<2e-6,"NHWC pooling parity with padded NCHW");
+    }
+}
+
+ZTK_CASE(cpu_layout_chain, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    LayerParam p;p.normalized_dim=7;p.norm_dim=1;p.eps=1e-3;
+    std::unique_ptr<Layer,decltype(&Layer::destroy)> ln(Layer::create(LayerType::LayerNorm,p),Layer::destroy);
+    auto x=Tensor::randn({2,3,9,11},1801),w=Tensor::randn({7,3,3,3},1802);
+    Conv2dOptions o;o.pad={1,1};
+    Runtime::set_grad_enabled(true);
+    auto plain=Tensor::conv2d(x,w,o).detach();
+    auto expected=Activator::silu(ln->forward(plain)).detach();
+    Runtime::set_grad_enabled(false);
+    auto make=[&]{return Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,w),o);};
+    auto fused=ln->forward_silu(make());
+    check(max_diff(back(fused),expected)<3e-5,"NHWC conv LN SiLU equals plain composition");
+    auto a=make();auto alias=a;
+    auto view=a.slice(1,1,6).transpose(2,3).clone();
+    check(max_diff(back(view),plain.slice(1,1,6).transpose(2,3).clone())<3e-5,"layout materialization preserves views");
+    if(ztk_dev==Device::CPU) {
+        alias.data<float>()[0]=123.f;
+        check(a.data<float>()[0]==123.f,"writable pointer aliases remain authoritative");
+    }
+    auto b=make();
+    auto sum=Tensor::add(b,b);auto product=Tensor::mul(b,on(ztk_dev,Tensor::ones({1,7,1,1})));
+    auto up=Tensor::upsample2x_nearest(product);
+    auto cat=Tensor::cat({b,sum},1);
+    check(max_diff(back(up),Tensor::upsample2x_nearest(plain))<3e-5,"NHWC broadcast and upsample");
+    check(max_diff(back(cat),Tensor::cat({plain,Tensor::add(plain,plain)},1))<6e-5,"NHWC concatenate and residual");
+    if(ztk_dev==Device::CPU) {
+        auto src=Tensor::randn({2,2,3,3},1810),weight=Tensor::ones({2,2,1,1});
+        auto value=Tensor::conv2d(src,weight).clone();
+        auto expected_alias=Tensor::conv2d(value,value);
+        auto packed=Tensor::conv2d(src,weight);
+        check(max_diff(Tensor::conv2d(packed,packed),expected_alias)<1e-4,"activation may also alias convolution weights");
+    }
+    // Switching back to training consumes the same logical tensor and records
+    // ordinary native LN+SiLU gradients on every available backend.
+    auto train_x=make();train_x.requires_grad(true);Runtime::set_grad_enabled(true);
+    auto loss=ln->forward_silu(train_x);while(loss.dim_count())loss=Tensor::sum(loss,0);
+    loss.backward();check(train_x.grad().numel()==train_x.numel(),"fused entry retains training gradient path");
+}
+
+ZTK_CASE(prepared_scale_reuse, false) {
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    LayerParam p;p.in=5;p.out=9;p.kernel={3,3};p.bias=false;p.conv.pad={1,1};
+    const auto resident=Runtime::cpu_plan_stats().packed_weight_bytes;
+    {
+        std::unique_ptr<Layer,decltype(&Layer::destroy)> layer(Layer::create(LayerType::Conv2d,p),Layer::destroy);
+        layer->prepare_inference();
+        for(int size:{8,12,16,24,32,48})layer->forward(Tensor::ones({1,5,size,size},DType::F32,ztk_dev));
+        const auto before=Runtime::cpu_plan_stats();
+        for(int size:{48,8,24,16,12,32})layer->forward(Tensor::ones({1,5,size,size},DType::F32,ztk_dev));
+        const auto after=Runtime::cpu_plan_stats();
+        if(ztk_dev==Device::CPU && Runtime::cpu_onednn_available() && !std::getenv("ZNN_NO_ONEDNN"))
+            check(after.prepared_hits-before.prepared_hits==6,"oneDNN optimized path is actually exercised");
+        if(after.prepared_hits>before.prepared_hits) {
+            check(after.prepared_hits-before.prepared_hits==6,"all six scales hit prepared LRU");
+            check(after.prepared_misses==before.prepared_misses,"shape alternation does not rebuild plans");
+            check(after.weight_reorders==before.weight_reorders,"shape alternation reuses packed weights");
+        }
+        check(after.packed_weight_bytes<=size_t(64)*1024*1024,"packed weights obey process-wide budget");
+    }
+    check(Runtime::cpu_plan_stats().packed_weight_bytes==resident,"owner destruction returns packed-weight credit");
+}
+
+ZTK_CASE(cpu_layout_parallel_read, false) {
+    if(ztk_dev!=Device::CPU)return;
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    auto x=Tensor::randn({1,7,31,33},1890),w=Tensor::randn({7,7,1,1},1891);
+    auto plain=Tensor::conv2d(x,w).clone();
+    auto expected=Activator::silu(plain);
+    for(int repeat=0;repeat<8;++repeat) {
+        auto packed=Tensor::conv2d(x,w);Tensor a,b;std::atomic<bool> go{false};
+        std::exception_ptr ea,eb;
+        std::thread first([&]{while(!go.load())std::this_thread::yield();try{a=Activator::silu(packed);}catch(...){ea=std::current_exception();}});
+        std::thread second([&]{while(!go.load())std::this_thread::yield();try{b=packed.transpose(2,3).clone();}catch(...){eb=std::current_exception();}});
+        go=true;first.join();second.join();
+        if(ea)std::rethrow_exception(ea);if(eb)std::rethrow_exception(eb);
+        check(max_diff(a,expected)<1e-5 && max_diff(b,plain.transpose(2,3).clone())<1e-5,"concurrent consumer and public materialization are safe");
+    }
+}
+
+ZTK_CASE(prepared_convolution, false) {
+    struct GradRestore { bool old=Runtime::grad_enabled(); ~GradRestore(){Runtime::set_grad_enabled(old);} } restore;
+    Runtime::set_grad_enabled(false);
+    for(int groups : {1,2,4}) {
+        LayerParam p;p.in=4;p.out=4;p.kernel={3,3};p.bias=true;p.conv.groups=groups;p.conv.pad={1,1};
+        std::unique_ptr<Layer,decltype(&Layer::destroy)> layer(Layer::create(LayerType::Conv2d,p),Layer::destroy);
+        auto parameters=layer->params();
+        auto original_w=parameters[0].clone(),original_b=parameters[1].clone();
+        check(layer->prepare_inference(),"convolution supports explicit preparation");
+        // Mutating public parameter aliases must not change the private snapshot.
+        for(int64_t i=0;i<parameters[0].numel();++i)parameters[0].data<float>()[i]+=.1f;
+        for(int64_t i=0;i<parameters[1].numel();++i)parameters[1].data<float>()[i]+=.2f;
+        for(int width : {9,11,9}) {
+            auto base=Tensor::randn({2,4,7,width},1401);
+            auto x=base.slice(0,1,2);
+            auto expected=Tensor::add(Tensor::conv2d(x,original_w,p.conv),original_b);
+            auto result=back(layer->forward(on(ztk_dev,x)));
+            check(max_diff(expected,result)<2e-4f,"snapshot isolation, groups, offset and shape replacement");
+        }
+        auto x=Tensor::randn({1,4,7,9},1402);
+        auto updated=Tensor::add(Tensor::conv2d(x,parameters[0],p.conv),parameters[1]);
+        layer->prepare_inference();
+        check(max_diff(updated,back(layer->forward(on(ztk_dev,x))))<2e-4f,"explicit refresh observes new weights and bias");
+        check(max_diff(updated,layer->forward(x))<2e-4f,"prepared state migrates back to CPU safely");
+        Runtime::set_grad_enabled(true);
+        bool rejected=false;try{layer->forward(x);}catch(const std::exception&){rejected=true;}
+        check(rejected,"prepared inference rejects autograd");
+        layer->train(true);
+        auto loss=layer->forward(on(ztk_dev,x));
+        while(loss.dim_count())loss=Tensor::sum(loss,0);
+        loss.backward();
+        auto grad=back(layer->params()[0].grad());bool correct=true;
+        for(int oc=0;oc<4;++oc)for(int c=0;c<4/groups;++c)
+            for(int kh=0;kh<3;++kh)for(int kw=0;kw<3;++kw) {
+                double expected=0;int channel=oc/(4/groups)*(4/groups)+c;
+                for(int h=0;h<7;++h)for(int v=0;v<9;++v) {
+                    int hi=h+kh-1,wi=v+kw-1;
+                    if(hi>=0&&hi<7&&wi>=0&&wi<9)expected+=x.data<float>()[(channel*7+hi)*9+wi];
+                }
+                float actual=grad.data<float>()[((oc*(4/groups)+c)*3+kh)*3+kw];
+                correct=correct&&std::isfinite(actual)&&std::abs(actual-expected)<1e-3;
+            }
+        auto bg=back(layer->params()[1].grad());
+        for(int64_t i=0;i<bg.numel();++i)correct=correct&&std::abs(bg.data<float>()[i]-63.f)<1e-4f;
+        check(correct,"train(true) restores weight/bias gradients matching manual sums");
+        Runtime::set_grad_enabled(false);
+        layer->prepare_inference();layer->prepare_inference(false);
+        check(max_diff(updated,back(layer->forward(on(ztk_dev,x))))<2e-4f,"explicit disable restores ordinary path");
+    }
+}
 
 // A single-channel 1x1 convolution can use the public plain layout directly.
 // Exercise offset inputs and changed buffers/weights across cached executions.

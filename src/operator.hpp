@@ -92,6 +92,13 @@ using ShapeInferenceFunction = void (*)(Span<const TensorMeta*> inputs, const vo
 // 数据几何经 Tensor 公共访问器获取(data<T>/strides/shape/device),
 // inputs 只读约定, outputs 已分配只管写
 using KernelFunction = void (*)(KernelContext& context, Span<const Tensor*> inputs, Span<Tensor*> outputs, const void* options);
+
+// Instance-owned inference execution state. Returning false uses the ordinary
+// kernel. The dispatcher still owns validation, shape inference and allocation.
+struct PreparedKernel {
+    virtual ~PreparedKernel() = default;
+    virtual bool execute(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*) = 0;
+};
 // 反向规则: 求出“对每个输入的梯度”! loss.backward() 时按逆拓扑序逐节点调用
 using GradientFunction = void (*)(BackwardContext& context);
 

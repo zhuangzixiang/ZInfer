@@ -36,7 +36,8 @@ public:
     const Operator* find(const char* name) const;
 
     // 派发执行一次算子调用(完整链路见文件头)
-    Tensor run(const Operator* op, Span<const Tensor*> inputs, const void* options);
+    Tensor run(const Operator* op, Span<const Tensor*> inputs, const void* options,
+               PreparedKernel* prepared = nullptr);
 
 private:
     OpDispatcher();     // 遍历 g_operator_list 建 name→Operator 索引

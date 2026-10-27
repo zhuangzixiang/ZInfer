@@ -50,12 +50,11 @@ do_eigen() {
 
 # ---- oneDNN 头(vendored 类型 + 构建生成头) ----
 do_onednn() {
-    if [ -f third_party/onednn/include/dnnl.h ]; then echo "[onednn] 已就位"; return 0; fi
     mkdir -p third_party/onednn/include
-    # 生成头(dnnl_config/version/hash): 随仓库走, 永不依赖 TEMP
-    cp tools/onednn-generated/*.h third_party/onednn/include/ 2>/dev/null || true
     # 类型头: 优先 TEMP 残留, 兜底 GitHub 源码
-    if [ -d "$TMP/oneDNN-3.13.4/include/oneapi" ]; then
+    if [ -f third_party/onednn/include/dnnl.h ] && [ -f third_party/onednn/include/oneapi/dnnl/dnnl_common.h ]; then
+        echo "[onednn] 类型头已就位，检查/修复生成头..."
+    elif [ -d "$TMP/oneDNN-3.13.4/include/oneapi" ]; then
         echo "[onednn] 从 TEMP 恢复..."
         cp -r "$TMP/oneDNN-3.13.4/include/"* third_party/onednn/include/
     else
@@ -65,11 +64,15 @@ do_onednn() {
         tar xzf "$TMP/onednn.tar.gz" -C "$TMP"
         cp -r "$TMP/oneDNN-3.13.4/include/"* third_party/onednn/include/
     fi
-    # 生成头覆盖(TEMP 的 odnn-build 版本更新则用它)
-    if [ -d "$TMP/odnn-build/include/oneapi/dnnl" ]; then
-        cp "$TMP/odnn-build/include/oneapi/dnnl/"*.h \
-           third_party/onednn/include/oneapi/dnnl/ 2>/dev/null || true
-    fi
+    # Root headers are forwarding wrappers, NOT generated configuration.
+    # Always install the real generated headers, including over a broken prior
+    # installation. A file-existence-only early return would preserve the bug.
+    grep -q '^#define ONEAPI_DNNL_DNNL_CONFIG_H' tools/onednn-generated/dnnl_config.h \
+      && grep -q '^#define DNNL_API' tools/onednn-generated/dnnl_config.h \
+      && grep -q '^#define DNNL_VERSION_PATCH 4' tools/onednn-generated/dnnl_version.h \
+      || { echo '[onednn] Invalid bundled generated headers' >&2; return 1; }
+    mkdir -p third_party/onednn/include/oneapi/dnnl
+    cp tools/onednn-generated/*.h third_party/onednn/include/oneapi/dnnl/ || return 1
     [ -f third_party/onednn/include/dnnl.h ] \
       && [ -f third_party/onednn/include/oneapi/dnnl/dnnl_config.h ] \
       && echo "[onednn] OK" || { echo "[onednn] FAIL"; return 1; }

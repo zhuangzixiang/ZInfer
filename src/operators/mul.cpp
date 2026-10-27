@@ -2,6 +2,7 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#include <Eigen/Dense>
 
 namespace znn {
 
@@ -11,6 +12,27 @@ static void mul_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, c
 
 static void mul_cpu(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
                         const void* o) {
+    // NCHW channel/scalar broadcast: contiguous SIMD spans instead of per-element
+    // multidimensional index calculation. NHWC is handled by CpuLayout upstream.
+    for(int swap=0;swap<2;++swap) {
+        const auto& x=*in[swap];const auto& b=*in[1-swap];auto& y=*out[0];
+        if(!(x.shape()==y.shape()) || !x.is_contiguous() || !b.is_contiguous())continue;
+        const bool scalar=b.numel()==1;
+        const bool channel=x.dim_count()==4 && b.dim_count()==4 && b.size(1)==x.size(1)
+            && (b.size(0)==1 || b.size(0)==x.size(0)) && b.size(2)==1 && b.size(3)==1;
+        if(!scalar && !channel)continue;
+        const float* xp=x.data<float>();const float* bp=b.data<float>();float* yp=y.data<float>();
+        const int64_t span=scalar?4096:x.size(2)*x.size(3);
+        if(!span)return;
+        const int64_t chunks=(x.numel()+span-1)/span;
+        #pragma omp parallel for if(x.numel()>4096)
+        for(int64_t i=0;i<chunks;++i) {
+            const int64_t off=i*span,len=std::min(span,x.numel()-off);
+            const float scale=bp[scalar?0:(b.size(0)==1?i%x.size(1):i)];
+            Eigen::Map<Eigen::ArrayXf>(yp+off,len)=Eigen::Map<const Eigen::ArrayXf>(xp+off,len)*scale;
+        }
+        return;
+    }
     if (!onednn::binary(in, out, (int)dnnl_binary_mul)) {
         mul_ref(c, in, out, o);
     }

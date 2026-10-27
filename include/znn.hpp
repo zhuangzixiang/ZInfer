@@ -15,7 +15,8 @@
 // [设备] 创建默认 CPU; 跨设备搬运入口 to_device()。数据读取原语
 //        (模板在库内显式实例化, v1: float/int64_t):
 //          data<T>()  返回本张量所在设备的裸数据指针(含视图偏移),
-//                     不映射不拷贝——CPU 张量=主机内存地址(主机可直读
+//                     CPU 推理内部布局会在首次访问时转为公开行主序，随后
+//                     返回稳定地址；CPU 张量=主机内存地址(主机可直读
 //                     直写); GPU 张量=显存地址, 仅供设备侧代码与设备
 //                     API(内核/cuBLAS/互操作)使用, 主机解引用=段错误
 //                     (同 PyTorch data_ptr 与 DLPack 的约定);
@@ -48,6 +49,16 @@ namespace znn {
 //   AUTO: 最优可用(TF32 → FP32 兜底)
 enum class Precision : uint8_t { FP32 = 0, TF32, FP16, BF16, AUTO };
 
+struct CpuMemoryStats {
+    size_t budget_bytes=0, cached_bytes=0, live_bytes=0, peak_live_bytes=0;
+    size_t allocation_count=0, reuse_count=0;
+};
+struct CpuPlanStats {
+    size_t ordinary_hits=0, ordinary_misses=0, prepared_hits=0, prepared_misses=0;
+    size_t packed_weight_bytes=0, weight_reorders=0, activation_reorders=0;
+    size_t layout_materializations=0;
+};
+
 class ZNN_API Runtime {
 public:
     static bool device_available(Device dev);   // 后端是否编入且可用(编译开关决定)
@@ -56,6 +67,11 @@ public:
     static bool grad_enabled();
     static void set_precision(Precision p);     // GEMM 精度(仅 GPU 后端生效)
     static Precision precision();
+    // CPU Tensor + oneDNN 临时缓冲共享池；预算仅约束空闲缓冲，不限制活跃张量。
+    static void set_cpu_memory_budget(size_t bytes);
+    static void trim_cpu_memory();
+    static CpuMemoryStats cpu_memory_stats();
+    static CpuPlanStats cpu_plan_stats();
 };
 
 // ---------------------------------------------------------------- Tensor
@@ -169,6 +185,7 @@ private:
     struct Impl;               // 内部实体, 定义在 znn_internal.hpp
     Impl* impl_;               // 引用计数句柄, 生命周期由库管理
     friend struct TensorTape;  // 内部建图访问(见 autograd.hpp; 实现细节)
+    friend struct CpuLayout;
 };
 
 // ---------------------------------------------------------------- Activator
@@ -207,8 +224,16 @@ public:
     virtual ~Layer() = default;
 
     virtual Tensor forward(const Tensor& x) = 0;
+    // 等价于 silu(forward(x))，允许内置层融合；训练/所有设备语义相同。
+    virtual Tensor forward_silu(const Tensor& x) { return Activator::silu(forward(x)); }
     virtual std::vector<Tensor> params() const = 0;   // 本层可训练权重(句柄共享, 供 Optimizer 更新)
     virtual void   train(bool mode = true) = 0;       // BN 统计更新/Dropout 生效与否
+
+    // 显式推理准备；目前 Conv2d 支持，其余层返回 false、保持普通路径。
+    // true: 独立复制当前参数，之后 params() 写入不影响快照；再次 true 刷新。
+    // false 或 train(true): 释放快照/计划，恢复当前训练参数。
+    // 准备后的 forward 要求 grad_enabled(false)，不支持并发使用同一层。
+    virtual bool prepare_inference(bool enabled = true) { return false; }
 
 protected:
     Layer() = default;                                 // 仅经 create / 继承构造

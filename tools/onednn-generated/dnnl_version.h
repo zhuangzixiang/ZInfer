@@ -1,5 +1,5 @@
 /*******************************************************************************
-* Copyright 2020 Intel Corporation
+* Copyright 2019 Intel Corporation
 *
 * Licensed under the Apache License, Version 2.0 (the "License");
 * you may not use this file except in compliance with the License.
@@ -14,9 +14,20 @@
 * limitations under the License.
 *******************************************************************************/
 
-#ifndef DNNL_VERSION_H
-#define DNNL_VERSION_H
+#ifndef ONEAPI_DNNL_DNNL_VERSION_H
+#define ONEAPI_DNNL_DNNL_VERSION_H
 
-#include "oneapi/dnnl/dnnl_version.h"
+// clang-format off
 
-#endif /* DNNL_VERSION_H */
+/// Major version
+#define DNNL_VERSION_MAJOR 3
+
+/// Minor version
+#define DNNL_VERSION_MINOR 13
+
+/// Patch version
+#define DNNL_VERSION_PATCH 4
+
+// clang-format on
+
+#endif

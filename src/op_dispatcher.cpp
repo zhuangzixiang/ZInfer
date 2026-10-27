@@ -3,6 +3,7 @@
 #include "autograd.hpp"
 #include "backend_slots.hpp"
 #include "znn_internal.hpp"
+#include "cpu_layout.hpp"
 #include "operators/shared.hpp"
 #include "op_profile.hpp"
 #include <cstdio>
@@ -87,11 +88,15 @@ const Operator* OpDispatcher::find(const char* name) const {
     return it == table_.end() ? nullptr : it->second;
 }
 
-Tensor OpDispatcher::run(const Operator* op, Span<const Tensor*> inputs, const void* options) {
+Tensor OpDispatcher::run(const Operator* op, Span<const Tensor*> inputs, const void* options,
+                         PreparedKernel* prepared) {
+    if (prepared && Runtime::grad_enabled())
+        throw std::runtime_error("znn: prepared inference requires grad_enabled(false)");
     if (inputs.size() == 0 || !op->infer) {
         throw std::runtime_error("znn: operator needs inputs and infer");
     }
     profiling::Scope profile(op->name,inputs);
+    CpuLayout::Guard layout_guard(inputs);
     // 0. 设备一致性校验(混合设备输入此前直达内核 = 越界读崩溃, 存量缺口)
     for (size_t i = 1; i < inputs.size(); ++i) {
         if (inputs[i]->device() != inputs[0]->device()) {
@@ -116,7 +121,7 @@ Tensor OpDispatcher::run(const Operator* op, Span<const Tensor*> inputs, const v
             for(size_t i=0;i<inputs.size();++i) {
                 owned[i]=((vk_views && inputs[i]->storage_offset()!=0)||!inputs[i]->is_contiguous())?inputs[i]->clone():*inputs[i];ptrs[i]=&owned[i];
             }
-            return run(op,Span<const Tensor*>(ptrs.data(),ptrs.size()),options);
+            return run(op,Span<const Tensor*>(ptrs.data(),ptrs.size()),options,prepared);
         }
     }
     // F16/BF16 storage uses the same numerically stable F32 operator kernels.
@@ -133,7 +138,7 @@ Tensor OpDispatcher::run(const Operator* op, Span<const Tensor*> inputs, const v
             promoted_ptrs[i] = &promoted[i];
         }
         return run(op, Span<const Tensor*>(promoted_ptrs.data(), promoted_ptrs.size()),
-                   options).to_dtype(storage_dtype);
+                   options,prepared).to_dtype(storage_dtype);
     }
     // 当前所有算术/训练 kernel 均以 F32 实现；I64 只作为 embedding
     // 的索引输入存在。拒绝把 F16/BF16/U8 静默重解释成 float 指针。
@@ -186,7 +191,9 @@ Tensor OpDispatcher::run(const Operator* op, Span<const Tensor*> inputs, const v
     KernelContext ctx{dev, nullptr, precision_};
     const bool fallback = dev != Device::CPU && kernel == op->ref;
     if (!fallback) {
-        kernel(ctx, inputs, Span<Tensor*>(outs, 1), options);
+        if (!force_ref && CpuLayout::propagate(op->name,inputs,out,options)) {}
+        else if (force_ref || !prepared || !prepared->execute(ctx, inputs, Span<Tensor*>(outs, 1), options))
+            kernel(ctx, inputs, Span<Tensor*>(outs, 1), options);
     } else {
         // 透明降级: 拷回 CPU 执行 ref, 结果拷回原设备(带一次性告警)
         // ZNN_STRICT_NATIVE=1: 降级即抛错(ztestkit 铁律验证用 —— 全算子原生)

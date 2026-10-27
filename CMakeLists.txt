@@ -59,6 +59,8 @@ set(ZNN_OPERATORS
     src/operators/avg_pool2d.cpp
     src/operators/upsample2x.cpp
     src/operators/layer_norm.cpp
+    src/cpu_memory.cpp
+    src/cpu_layout.cpp
     src/operators/batch_norm2d.cpp
     src/operators/attention.cpp
     src/operators/embedding.cpp
@@ -191,14 +193,22 @@ if(ZNN_VULKAN)
 endif()
 if(ZNN_METAL)
     target_compile_definitions(znn PRIVATE ZNN_METAL)
-    target_link_libraries(znn PRIVATE "-framework Metal" "-framework Foundation")
+    target_link_libraries(znn PRIVATE "-framework Metal" "-framework Foundation" "-framework MetalPerformanceShaders")
 endif()
 
 # Eigen 多线程 GEMM 走 OpenMP(MSVC /openmp; gcc/clang -fopenmp 由下方统一)
-# Apple Clang 不自带 libomp —— Mac 上跳过(单线程 Eigen + Metal/oneDNN 路径不受影响;
-# 需要时 brew install libomp 后删 APPLE 条件即可)
+if(MSVC)
+    target_compile_options(znn PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
+endif()
+# Apple Clang 需要外部 libomp；Mac 默认启用，显式关闭仅用于回退对照。
 if(MSVC AND NOT ZNN_CUDA)
     target_compile_options(znn PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/openmp>")
+elseif(APPLE)
+    option(ZNN_APPLE_OPENMP "Enable multithreaded CPU kernels on Apple (requires libomp)" ON)
+    if(ZNN_APPLE_OPENMP)
+        find_package(OpenMP REQUIRED COMPONENTS CXX)
+        target_link_libraries(znn PRIVATE OpenMP::OpenMP_CXX)
+    endif()
 elseif(NOT APPLE)
     find_package(OpenMP REQUIRED)
     target_link_libraries(znn PRIVATE OpenMP::OpenMP_CXX)
