@@ -193,8 +193,13 @@ const Operator g_attention_operator = {
 };
 
 Tensor Tensor::attention(const Tensor& q, const Tensor& k, const Tensor& v, bool causal) {
+    // 各后端内核按紧凑 [B,H,L,D] 行主序索引; 非连续视图(如 transpose 产物)
+    // 先材料化(clone 参与建图, 梯度透传回原张量)。
+    Tensor qc = q.is_contiguous() ? q : q.clone();
+    Tensor kc = k.is_contiguous() ? k : k.clone();
+    Tensor vc = v.is_contiguous() ? v : v.clone();
     const AttentionOptions o{causal};
-    const Tensor* ins[3] = {&q, &k, &v};
+    const Tensor* ins[3] = {&qc, &kc, &vc};
     return OpDispatcher::instance().run(&g_attention_operator,
                                         Span<const Tensor*>(ins, 3), &o);
 }

@@ -10,7 +10,10 @@
 
 #if defined(ZNN_VULKAN)
 
+// 值为 0 也算"已定义", 会让 vulkan.h 引 windows.h; 仅 Windows 需要
+#if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR 0
+#endif
 #include "vulkan/vulkan.h"
 #include "backends/vulkan/gen/common.h"
 #include "backends/vulkan/gen/gemm.h"
