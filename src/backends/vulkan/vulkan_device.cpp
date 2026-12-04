@@ -167,6 +167,8 @@ bool init_vulkan() {
     if (rci != VK_SUCCESS) return false;
 #define VK_LOAD_I2(name)                                                   \
     name = (PFN_##name)gipa(v->inst, #name);                               \
+    /* Android loader 对经实例句柄查询的全局级命令(vkCreateInstance 等)返回 NULL */ \
+    if (!name) name = (PFN_##name)VK_DL(#name);                            \
     if (!name) { std::fprintf(stderr, "[vk] inst-fn %s null\n", #name); return false; }
     VK_FOREACH_INSTANCE_FN(VK_LOAD_I2)
 #undef VK_LOAD_I2
