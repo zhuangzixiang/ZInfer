@@ -1,5 +1,9 @@
 # znn CPU/Vulkan 商用实时优化方案(对标 MNN/TNN/libtorch)
 
+> **[12-07 勘误]** 两处锚点已过时,详见 [znn_CPU_VK优化项详细设计_20261207.md](znn_CPU_VK优化项详细设计_20261207.md):
+> ① CPU 5.3s@640 系 dnnl.dll 未部署所致,部署后 1.10s;② VK@640 实测已 32.9ms(= CUDA 的 1/2,桌面达标),
+> 剩余差距集中在 Android 移动端。本文的框架分析与对标结论仍有效。
+
 日期: 2026-12-05(12-06 修订目标与差距量化) · 依据: zbench/ztestkit/modelkit 实测 + MNN/TNN/libtorch 公开资料
 
 ## 0. 同机锚点与差距总表(14600KF + RTX 4070 Laptop, UniFP)
