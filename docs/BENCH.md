@@ -475,3 +475,22 @@ cudaSetDevice/cudaFree/pool 属性 → 捕获作废, 改静态缓存; (b) `memse
 留在遗留默认流 → 与非阻塞流竞态(yolo BN 折叠的 zeros 触发, err 9~14 且逐次
 不同; 修复后三跑逐位一致)。err: 三模型全部恢复 1.1e-6~3.1e-5 确定值。
 回归: ztestkit STRICT cpu 584 + vk 1146 ALL GREEN。
+
+## [S4] A4 打通: 推理会话关全局梯度 → NHWC/blocked 布局直传激活(2026-12-08)
+
+根因: Phase3 的 CpuLayout 机制(conv SRC nhwc+DST blocked+add/mul/cat/upsample/LN/eltwise
+消费端+惰性材料化)早已全面接线, 但其门条件含 !grad_enabled() —— 推理会话从未关全局
+梯度, 整链一直跑 plain NCHW。修法: Inference::Run 进入即 set_grad_enabled(false)
+(退出恢复), 一行开关激活全链(推理语义本就无求导)。
+
+同进程 A/B(公平口径, ZNN_NO_ONEDNN=activation_layout 对照; 注: 长会话后机器
+整体降频 ~40%, 跨时段绝对值不可比):
+
+| 模型 CPU | NHWC ON | NHWC OFF | 加速 |
+|---|---|---|---|
+| unifp@640 | **105–120ms** | 143–172ms | **1.45×** |
+| yolov8n@128 | **5.2–7.3ms** | 6.5–9.3ms | ~1.25× |
+| unet_smp@128 | 11.9–12.7ms | 11.2–14.7ms | 噪声带内持平 |
+
+err 同量级(布局不同数值路径, unifp 3.3e-5↔2.6e-5); cuda 7.3–8.0/vk 21.9–22.5ms
+无回归(GPU 不走 CpuLayout)。znn 未改, 无需重跑 ztestkit。
