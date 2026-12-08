@@ -13,7 +13,10 @@ static void sum_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, c
 static void sum_cpu(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
                          const void* o) {
     const ReduceAttrs* a = static_cast<const ReduceAttrs*>(o);
-    if (!onednn::reduce(in, out, a->dim, /*mean=*/false)) {
+    const Shape& s = in[0]->shape();
+    const int64_t dim = a->dim < 0 ? a->dim + s.rank : a->dim;
+    // 原生并行规约(与 mean 共用; scale=1)
+    if (!sum_into_mt(*in[0], dim, a->keepdim, *out[0], 1.f)) {
         sum_ref(c, in, out, o);
     }
 }

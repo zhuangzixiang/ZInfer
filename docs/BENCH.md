@@ -391,3 +391,26 @@ err 全部维持 ~2e-5; unifp 无 BN 不受影响。附带收益: 5 算子→1 �
 
 err 1.1–4.3e-5 不变。端到端未随动的原因(诚实记录): 图内 attention 形状 L=400 本就只 ~17ms,
 占比被 profile 通胀高估; 当前 CPU 墙上真实大头 = **mean(127 次/前向 × ~1ms/次)** → A3。
+
+## [A3] mean/sum CPU: 原生并行规约替换 oneDNN reduction(2026-12-08)
+
+原设计(pd 缓存)先行证伪: 缓存命中后端到端无变化(193–213ms, 噪声带)—— oneDNN pd 创建
+本就走内建原语缓存, 非真开销。裸探针定位真凶: oneDNN reduction 对 strided 通道归约
+([1,96,160,160] dim=1)2.91ms vs 手写 OMP 块内流式累加 0.287ms(**10×**), 逐位一致(err=0)。
+修法: shared.cpp 新增 `sum_into_mt`(输出按块切分, 块内"清零→逐 reduce 步连续流读→缩放",
+scale 折叠 mean), mean/sum CPU 槽改走原生; oneDNN reduce 委托+dynlib reduction_pd 符号
+一并删除(无死注册)。
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 裸 mean [1,96,160,160] dim=1 | 2.91ms | **0.078ms(37×)** |
+| unifp@640 CPU 端到端 | 170–187ms | **124–160ms(median ~140, 1.3×)** |
+| mean 段(profile) | ~54ms/前向(45.9% 含通胀) | **~12ms/前向(17.2%)** |
+| err(4 输出) | 1.24e-5…4.3e-5 | 逐位不变 |
+| 消费 | — | oneDNN reduction 路径删除(探针证实对通道归约慢 10×) |
+
+修后全后端复测: unifp@640 cpu 124–160 / cuda 17.0–18.1 / vk 32.6–42.4ms;
+yolo@128 cpu 5.8–6.5 / cuda 2.4 / vk 4.9–5.1ms; unet@128 cpu 10.1–11.8 / cuda 1.3 / vk 6.5–8.3ms
+(GPU 路径不受影响, 无回归)。回归: ztestkit STRICT cpu 584 + vk 1146 ALL GREEN, znn_test 通过。
+新占位: conv2d 32.4% / mean 17.2% / attention 12.0%; op 主机时间 117→71ms/前向,
+余 ~70ms 为图走查/分配/派发开销(下一候选)。

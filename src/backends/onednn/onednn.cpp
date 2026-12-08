@@ -205,40 +205,6 @@ bool softmax(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim) {
                 out[0]->data<float>());
 }
 
-// ---- 规约(sum/mean 沿 dim; keepdim 由 out 形状体现) ----
-bool reduce(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim, bool mean) {
-    if (dn::family_off("reduce") || !dn::available_onednn()) return false;
-    const Tensor& x = *in[0];
-    const Tensor& y = *out[0];
-    if (dim < 0) dim += x.dim_count();
-    if (!x.is_contiguous() || !y.is_contiguous()) return false;
-    // 小规约回落仅适用于末维连续归约(ref 顺访缓存足够快); strided 通道归约
-    // (如 NCHW dim=1)的 ref 是跨步访存灾难, 任意规模都交 oneDNN(C0 实测: mean 占 CPU 87.8%)
-    const bool innermost = dim == x.dim_count() - 1;
-    if (innermost && x.numel() < (int64_t)1 << 20) return false;
-    Eng eng;
-    Stm stm;
-    if (!eng.ok() || !stm.ok()) return false;
-    Md src, dst;
-    if (!src.from(x) || !dst.from(y)) return false;
-    Pd pd;
-    if (dn::reduction_pd(&pd.p, eng.p, (dnnl_alg_kind_t)dnnl_reduction_sum,
-                         src.p, dst.p, 0.f, 0.f, nullptr) != dnnl_success) {
-        return false;
-    }
-    if (!exec(eng.p, stm.p, pd.p, x.data<float>(), nullptr, y.data<float>())) {
-        return false;
-    }
-    if (mean) {   // mean = sum × 1/n(原地单遍缩放, 免去临时张量+回拷)
-        const float inv = 1.f / float(x.size(dim));
-        float* p = y.data<float>();
-        const int64_t n = y.numel();
-        #pragma omp parallel for schedule(static) if(n > (int64_t)1 << 16)
-        for (int64_t i = 0; i < n; ++i) p[i] *= inv;
-    }
-    return true;
-}
-
 // ---- GEMM: 行主序 C = A × op(B), 列主序 dnnl_sgemm 映射(同 cuBLAS) ----
 bool gemm(const float* A, int lda, const float* B, int ldb,
           float* C, int ldc, int M, int N, int K, bool trans_b) {

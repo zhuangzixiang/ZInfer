@@ -49,6 +49,9 @@ struct ReduceAttrs {                 // sum/mean 的调用选项
 
 // 沿 dim 求和写入 out(out 形状已按 keepdim 约定分配)
 void sum_into(const Tensor& x, int64_t dim, bool keepdim, Tensor& out);
+// 并行版(连续张量, 块内流式累加; scale=1 为 sum, 1/n 为 mean;
+// 非连续/形状不符返回 false 由调用方回落)
+bool sum_into_mt(const Tensor& x, int64_t dim, bool keepdim, Tensor& out, float scale);
 // 便利封装: 自行分配输出
 Tensor sum_along(const Tensor& x, int64_t dim, bool keepdim);
 // sum 的梯度: 把 g 沿 dim 广播回 in_shape 写入 out(mean 梯度再除以 n)

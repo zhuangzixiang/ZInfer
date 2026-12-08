@@ -105,7 +105,6 @@ decltype(&dnnl_sgemm) sgemm = nullptr;
 decltype(&dnnl_eltwise_forward_primitive_desc_create) eltwise_pd = nullptr;
 decltype(&dnnl_binary_primitive_desc_create)          binary_pd = nullptr;
 decltype(&dnnl_softmax_forward_primitive_desc_create) softmax_pd = nullptr;
-decltype(&dnnl_reduction_primitive_desc_create)       reduction_pd = nullptr;
 decltype(&dnnl_convolution_forward_primitive_desc_create) conv_pd = nullptr;
 decltype(&dnnl_pooling_forward_primitive_desc_create)     pool_pd = nullptr;
 decltype(&dnnl_layer_normalization_forward_primitive_desc_create) ln_pd = nullptr;
@@ -182,7 +181,6 @@ bool available_onednn() {
             ZNN_DLSYM_DNNL(eltwise_pd, "dnnl_eltwise_forward_primitive_desc_create");
             ZNN_DLSYM_DNNL(binary_pd, "dnnl_binary_primitive_desc_create");
             ZNN_DLSYM_DNNL(softmax_pd, "dnnl_softmax_forward_primitive_desc_create");
-            ZNN_DLSYM_DNNL(reduction_pd, "dnnl_reduction_primitive_desc_create");
             ZNN_DLSYM_DNNL(conv_pd, "dnnl_convolution_forward_primitive_desc_create");
             ZNN_DLSYM_DNNL(pool_pd, "dnnl_pooling_forward_primitive_desc_create");
             ZNN_DLSYM_DNNL(ln_pd, "dnnl_layer_normalization_forward_primitive_desc_create");

@@ -25,8 +25,8 @@ bool binary(Span<const Tensor*> in, Span<Tensor*> out, int alg);
 
 bool softmax(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim);
 
-// 规约: sum/mean 沿 dim(keepdim 由 out 形状体现)
-bool reduce(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim, bool mean);
+// 规约(sum/mean)不再走 oneDNN: reduction 原语对 strided 通道归约比
+// 原生并行内核(shared.cpp sum_into_mt)慢 10 倍, 委托路径已删除。
 
 // GEMM: C[M,N] = A[M,K] × op(B); trans_b=true 时 B 为 [N,K] 行主序(× w^T)
 bool gemm(const float* A, int lda, const float* B, int ldb,

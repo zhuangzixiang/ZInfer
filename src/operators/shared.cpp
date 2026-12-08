@@ -2,6 +2,7 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#include "cpu_parallel.hpp"
 #if defined(ZNN_VULKAN)
 #include "backends/vulkan/vulkan_backend.hpp"
 #endif
@@ -327,6 +328,42 @@ Tensor sum_along(const Tensor& x, int64_t dim, bool keepdim) {
     }
     sum_into(x, dim, keepdim, r);
     return r;
+}
+
+bool sum_into_mt(const Tensor& x, int64_t dim, bool keepdim, Tensor& out, float scale) {
+    // 并行连续归约: 输出按块切分, 块内"先清零 → 逐 reduce 步流式累加 → 缩放",
+    // 每 reduce 步内层连续读(对 NCHW 通道归约即 probe 实测 10× 的访问序);
+    // 不可用时返回 false(调用方回落 ref), scale=1 为 sum、1/n 为 mean。
+    if (!x.is_contiguous() || !out.is_contiguous()) return false;
+    if (dim < 0) dim += x.dim_count();
+    if (dim < 0 || dim >= x.dim_count()) return false;
+    int64_t outer = 1, R = x.size(dim), inner = 1;
+    for (int64_t d = 0; d < dim; ++d) outer *= x.size(d);
+    for (int64_t d = dim + 1; d < x.dim_count(); ++d) inner *= x.size(d);
+    if (out.numel() != outer * inner) return false;   // 防御: 形状不符交 ref
+    const float* xp = x.data<float>();
+    float* op = out.data<float>();
+    constexpr int64_t BS = 8192;                      // 输出块(元素)
+    const int64_t bpO = (inner + BS - 1) / BS;
+    const int64_t nblk = outer * bpO;
+    const int at = cpu_workers(outer * inner * R, nblk);
+    #pragma omp parallel for num_threads(at) schedule(static) if(at > 1)
+    for (int64_t blk = 0; blk < nblk; ++blk) {
+        const int64_t o = blk / bpO;
+        const int64_t j0 = (blk - o * bpO) * BS;
+        const int64_t jn = j0 + BS < inner ? j0 + BS : inner;
+        float* yp = op + o * inner + j0;
+        const int64_t w = jn - j0;
+        for (int64_t i = 0; i < w; ++i) yp[i] = 0.f;
+        const float* xb = xp + o * R * inner + j0;
+        for (int64_t r = 0; r < R; ++r) {
+            const float* xr = xb + r * inner;
+            for (int64_t i = 0; i < w; ++i) yp[i] += xr[i];
+        }
+        if (scale != 1.f)
+            for (int64_t i = 0; i < w; ++i) yp[i] *= scale;
+    }
+    return true;
 }
 
 void sum_grad_into(const Tensor& g, int64_t dim, bool keepdim,

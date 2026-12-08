@@ -93,7 +93,6 @@ extern decltype(&dnnl_sgemm) sgemm;
 extern decltype(&dnnl_eltwise_forward_primitive_desc_create) eltwise_pd;
 extern decltype(&dnnl_binary_primitive_desc_create)          binary_pd;
 extern decltype(&dnnl_softmax_forward_primitive_desc_create) softmax_pd;
-extern decltype(&dnnl_reduction_primitive_desc_create)       reduction_pd;
 extern decltype(&dnnl_convolution_forward_primitive_desc_create) conv_pd;
 extern decltype(&dnnl_pooling_forward_primitive_desc_create)     pool_pd;
 extern decltype(&dnnl_layer_normalization_forward_primitive_desc_create) ln_pd;
