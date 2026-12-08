@@ -307,3 +307,15 @@ LN 小于 0.1ms 属可接受. Metal 端由用户 Mac 构建后跑同 zbench 补�
 2. CUDA 分布符合预期(conv 主导), 无异常;
 3. VK 为 host 提交口径(延迟提交模式含 flush 等待), 设备侧归因需 GPU timeline, 表内仅作相对参考。
 profile 修复: CSV key 分隔符 ','→';'(原与列分隔冲突)。
+
+## [C1.0] dnnl 成对部署(2026-12-08)
+
+机制: `third_party/onednn/bin/dnnl.dll`(预编译,不锁版本)→ `zbuild_dll.bat` 成对拷贝进 build-dll;
+缺库时一次性 stderr WARN(终结静默降级)。同会话同二进制 A/B(unifp@640 CPU):
+
+| 状态 | 前向 | 加速 |
+|---|---|---|
+| 缺 dnnl(Eigen 回退 + WARN) | 4.06–4.19s | 1× |
+| 成对部署(oneDNN 生效) | **0.69–0.73s** | **5.9×** |
+
+部署态全后端: unifp@640 cpu 0.69s / cuda 16.6ms / vk 34.6ms;yolo@128 cpu 9.1ms / cuda 4.7ms / vk 6.9ms。

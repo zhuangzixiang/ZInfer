@@ -212,6 +212,10 @@ bool available_onednn() {
                     std::getenv("ZNN_ONEDNN_LIBRARY") ? std::getenv("ZNN_ONEDNN_LIBRARY") : "automatic");
         }
         #endif
+        if (!ok)   // 终结静默降级: 缺库即一次性明示(放置 dnnl.dll 于 znn.dll 同目录即恢复)
+            std::fprintf(stderr,
+                         "[znn oneDNN] dnnl library not found - CPU fast paths disabled "
+                         "(Eigen fallback); place dnnl.dll beside znn.dll\n");
         done = true;
     }
     return ok;

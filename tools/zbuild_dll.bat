@@ -16,3 +16,6 @@ if not exist build-dll\CMakeCache.txt (
     cmake -S . -B build-dll -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="/utf-8" -DZNN_CUDA=ON -DZNN_VULKAN=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DZNN_BUILD_DLL=ON -DZNN_BUILD_TESTS=OFF -DZNN_BUILD_TESTKIT=OFF || exit /b 1
 )
 cmake --build build-dll --target znn || exit /b 1
+
+rem pair-deploy: prebuilt oneDNN ships beside znn.dll (missing = silent Eigen fallback + one-time warn)
+if exist third_party\onednn\bin\dnnl.dll copy /y third_party\onednn\bin\dnnl.dll build-dll\ >nul || exit /b 1
