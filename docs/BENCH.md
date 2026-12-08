@@ -334,3 +334,19 @@ OMP 保留开启: 后续 mean/LN/Eigen 内核线程化依赖它。
 一处生效两端)+ Eigen GEMM;ZNN_CPU_GRAIN 默认粒度统一 32768 元素/worker(原 x64=0 恒满线程)。
 实测: **±0**(762–818ms 波动内)—— C0 已证 mean 占 87.8% 且走单线程 ref,
 线程项在其修复(C2')前为二阶量。API 已导出(dumpbin 验证), modelkit cpu_threads 可直接接入。
+
+## [C2'] mean/reduce CPU 修复(2026-12-08, C0 改写后的第一优先)
+
+根因: onednn::reduce 的 <1M 元素回落门对 strided 通道归约(NCHW dim=1)误杀 —— ref 跨步访存
+是灾难路径(unifp 全部 mean 调用 460K–920K 全部落 ref, 占 CPU 87.8%)。
+修法: 回落门仅保留给末维连续归约(ref 顺访缓存本就快); mean 尾缩放改原地单遍(免临时张量+回拷)。
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| unifp@640 CPU 前向 | 705–818ms | **165–190ms(4.3×)** |
+| err(4 输出) | ~1e-5 | 1.1e-5/3.4e-5(不变) |
+| mean 占比(profile) | 87.8% | 30.3% |
+
+修后全后端: unifp@640 cpu ~175ms / cuda 17.9ms / vk 34–38ms;yolo@128 cpu ~11ms / cuda 5.0ms / vk 7.3ms。
+**新榜首: attention 48.9%**(CPU 侧组合 Eigen matmul)—— 下一刀; mean 余量 30.3%(疑 per-call pd 创建,
+pd 缓存候选)。

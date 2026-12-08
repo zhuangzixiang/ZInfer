@@ -212,7 +212,10 @@ bool reduce(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim, bool mean) {
     const Tensor& y = *out[0];
     if (dim < 0) dim += x.dim_count();
     if (!x.is_contiguous() || !y.is_contiguous()) return false;
-    if (x.numel() < (int64_t)1 << 20) return false;   // 小规约回落(ref 更快)
+    // 小规约回落仅适用于末维连续归约(ref 顺访缓存足够快); strided 通道归约
+    // (如 NCHW dim=1)的 ref 是跨步访存灾难, 任意规模都交 oneDNN(C0 实测: mean 占 CPU 87.8%)
+    const bool innermost = dim == x.dim_count() - 1;
+    if (innermost && x.numel() < (int64_t)1 << 20) return false;
     Eng eng;
     Stm stm;
     if (!eng.ok() || !stm.ok()) return false;
@@ -226,13 +229,12 @@ bool reduce(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim, bool mean) {
     if (!exec(eng.p, stm.p, pd.p, x.data<float>(), nullptr, y.data<float>())) {
         return false;
     }
-    if (mean) {   // mean = sum × 1/n(复用 Eigen 快速路径元素乘)
-        const int64_t n = x.size(dim);
-        Tensor inv = Tensor::full(Shape{}, 1.0 / (double)n, DType::F32,
-                                  Device::CPU);
-        Tensor scaled = Tensor::mul(y, inv);
-        std::memcpy(y.data<float>(), scaled.data<float>(),
-                    (size_t)y.numel() * sizeof(float));
+    if (mean) {   // mean = sum × 1/n(原地单遍缩放, 免去临时张量+回拷)
+        const float inv = 1.f / float(x.size(dim));
+        float* p = y.data<float>();
+        const int64_t n = y.numel();
+        #pragma omp parallel for schedule(static) if(n > (int64_t)1 << 16)
+        for (int64_t i = 0; i < n; ++i) p[i] *= inv;
     }
     return true;
 }
