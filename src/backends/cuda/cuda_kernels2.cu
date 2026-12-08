@@ -160,7 +160,7 @@ void upsample2x_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const long long total = x.numel();
     // 输入连续时按平面索引; 非连续走 ref 级材料化
     Tensor xc = x.is_contiguous() ? x : x.clone();
-    upsample2x_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock>>>(
+    upsample2x_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
         dptr(xc), dptr(*out[0]), total, w_in, w_in * 2);
 }
 
@@ -175,13 +175,13 @@ void softmax_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         const int64_t d = x.size(-1);
         const int64_t n = x.numel() / d;
         if (d <= 32) {
-            softmax_small_k<<<static_cast<unsigned>(n), 32>>>(dptr(x), dptr(*out[0]),
+            softmax_small_k<<<static_cast<unsigned>(n), 32, 0, znn::cuda_backend::stream()>>>(dptr(x), dptr(*out[0]),
                                                               n, static_cast<int>(d));
             return;
         }
         dim3 block(32, 8);
         dim3 grid(static_cast<unsigned>((n + 7) / 8));
-        softmax_lastdim_k<<<grid, block, 2 * 8 * 32 * sizeof(float)>>>(
+        softmax_lastdim_k<<<grid, block, 2 * 8 * 32 * sizeof(float), znn::cuda_backend::stream()>>>(
             dptr(x), dptr(*out[0]), n, d);
         return;
     }
@@ -200,7 +200,7 @@ void softmax_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     }
     dim3 block(32, 8);
     dim3 grid(static_cast<unsigned>((rows + 7) / 8));
-    softmax_dim_k<<<grid, block>>>(dptr(x), dptr(*out[0]), rows, m);
+    softmax_dim_k<<<grid, block, 0, znn::cuda_backend::stream()>>>(dptr(x), dptr(*out[0]), rows, m);
 }
 
 // ---- sum / mean 任意维规约: 每线程沿 dim 求和(与 CPU 语义一致;
@@ -283,8 +283,8 @@ static void reduce_host(Span<const Tensor*> in, Span<Tensor*> out,
     const long long seg = (m.n_dim + nseg - 1) / nseg;
     Tensor part = Tensor::empty(Shape{total * nseg}, DType::F32, Device::CUDA);
     dim3 grid((unsigned)total, (unsigned)nseg);
-    reduce_part_k<<<grid, kRedBlk>>>(dptr(x), dptr(part), seg, m);
-    reduce_final_k<<<(unsigned)((total + kRedBlk - 1) / kRedBlk), kRedBlk>>>(
+    reduce_part_k<<<grid, kRedBlk, 0, znn::cuda_backend::stream()>>>(dptr(x), dptr(part), seg, m);
+    reduce_final_k<<<(unsigned)((total + kRedBlk - 1) / kRedBlk), kRedBlk, 0, znn::cuda_backend::stream()>>>(
         dptr(part), dptr(*out[0]), total, nseg, m.scale);
 }
 
@@ -324,7 +324,7 @@ void cross_entropy_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> ou
                         const void*) {
     require_contiguous2c(*in[0], *in[1], *out[0]);
     const Tensor& x = *in[0];
-    cross_entropy_k<<<1, kBlock, kBlock * sizeof(float)>>>(
+    cross_entropy_k<<<1, kBlock, kBlock * sizeof(float), znn::cuda_backend::stream()>>>(
         dptr(x), dptr_i64(*in[1]), dptr(*out[0]),
         x.size(0), x.size(1));
 }
@@ -348,7 +348,7 @@ __global__ void mse_k(const float* p, const float* t, float* loss, int64_t n) {
 
 void mse_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void*) {
     require_contiguous2c(*in[0], *in[1], *out[0]);
-    mse_k<<<1, kBlock, kBlock * sizeof(float)>>>(
+    mse_k<<<1, kBlock, kBlock * sizeof(float), znn::cuda_backend::stream()>>>(
         dptr(*in[0]), dptr(*in[1]), dptr(*out[0]),
         in[0]->numel());
 }
@@ -467,14 +467,14 @@ __global__ void avg_pool_grad_k(const float* g, float* dx, long long total,
 void max_pool_grad_cuda(const float* x, const float* g, float* dx, long long total,
                         int H, int W, int HO, int WO,
                         int kh, int kw, int sh, int sw, int ph, int pw) {
-    max_pool_grad_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock>>>(x, g, dx, total, H, W, HO, WO,
+    max_pool_grad_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(x, g, dx, total, H, W, HO, WO,
                                                kh, kw, sh, sw, ph, pw);
 }
 
 void avg_pool_grad_cuda(const float* g, float* dx, long long total,
                         int H, int W, int HO, int WO,
                         int kh, int kw, int sh, int sw, int ph, int pw) {
-    avg_pool_grad_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock>>>(g, dx, total, H, W, HO, WO,
+    avg_pool_grad_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(g, dx, total, H, W, HO, WO,
                                                kh, kw, sh, sw, ph, pw);
 }
 
@@ -506,7 +506,7 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     if (G > 1) {
         // 分组走直接内核: im2col 列切片路径在 kit 矩阵对拍中暴露数值错
         // (ztestkit conv2d groups), 朴素内核与 CPU ref 逐位一致
-        conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock>>>(
+        conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
             dptr(x), dptr(w), dptr(y),
             N, C, H, W, O, KH, KW, HO, WO,
             o->stride[0], o->stride[1], o->pad[0], o->pad[1],
@@ -516,7 +516,7 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
 
     const int spatial=HO*WO;
     Tensor col=Tensor::empty(Shape{N,CK,spatial},DType::F32,Device::CUDA);
-    im2col_k<<<unsigned((M*C+kBlock-1)/kBlock),kBlock>>>(
+    im2col_k<<<unsigned((M*C+kBlock-1)/kBlock),kBlock, 0, znn::cuda_backend::stream()>>>(
         dptr(x),dptr(col),N,C,H,W,HO,WO,KH,KW,
         o->stride[0],o->stride[1],o->pad[0],o->pad[1],o->dilation[0],o->dilation[1]);
     bool ok=true;
@@ -526,7 +526,7 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     if(ok)return;
 
     // 兜底: 朴素卷积(cuBLAS 缺失或 GEMM 失败)
-    conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock>>>(
+    conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(w), dptr(y),
         N, C, H, W, O, KH, KW, HO, WO,
         o->stride[0], o->stride[1], o->pad[0], o->pad[1],
@@ -591,7 +591,7 @@ void max_pool2d_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const PoolCallOptions* o = static_cast<const PoolCallOptions*>(options);
     const Tensor& x = *in[0];
     Tensor& y = *out[0];
-    max_pool_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock>>>(
+    max_pool_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(y),
         x.size(0), x.size(1), x.size(2), x.size(3), y.size(2), y.size(3),
         o->kernel[0], o->kernel[1], o->pool.stride[0], o->pool.stride[1],
@@ -615,9 +615,9 @@ void avg_pool2d_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     Tensor& y = *out[0];
     if(y.size(2)==1 && y.size(3)==1 && o->pool.pad[0]==0 && o->pool.pad[1]==0
        && o->kernel[0]==x.size(2) && o->kernel[1]==x.size(3)) {
-        global_avg_pool_k<<<unsigned(y.numel()),256>>>(dptr(x),dptr(y),int(x.size(2)*x.size(3)));return;
+        global_avg_pool_k<<<unsigned(y.numel()),256, 0, znn::cuda_backend::stream()>>>(dptr(x),dptr(y),int(x.size(2)*x.size(3)));return;
     }
-    avg_pool_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock>>>(
+    avg_pool_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(y),
         x.size(0), x.size(1), x.size(2), x.size(3), y.size(2), y.size(3),
         o->kernel[0], o->kernel[1], o->pool.stride[0], o->pool.stride[1],
@@ -706,10 +706,10 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
                       int KH, int KW, int HO, int WO,
                       int sh, int sw, int ph, int pw, int dh, int dw_, int G) {
     const int64_t dw_total = (int64_t)O * (C / G) * KH * KW;
-    conv2d_dw_k<<<(int)((dw_total + 255) / 256), 256>>>(
+    conv2d_dw_k<<<(int)((dw_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
         x, g, dw, N, C, H, W, O, KH, KW, HO, WO, sh, sw, ph, pw, dh, dw_, G);
     const int64_t dx_total = (int64_t)N * C * H * W;
-    conv2d_dx_k<<<(int)((dx_total + 255) / 256), 256>>>(
+    conv2d_dx_k<<<(int)((dx_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
         g, w, dx, N, C, H, W, O, KH, KW, HO, WO, sh, sw, ph, pw, dh, dw_, G);
 }
 

@@ -454,3 +454,24 @@ GPU 收益主要来自节点数大减(launch 结构开销), CPU 来自单遍融�
 err: unifp 1.0–3.3e-5(同量级); 937→约 400 节点。回归: ztestkit STRICT cpu 584 ALL GREEN。
 调试插曲(记录): 通配按名拾 reshape 会被别的活 reshape 抢先 → 改为从 div/mul 消费关系反查;
 mul(c,c) 按位计数使 c 的使用数=3 而非 2。
+
+## [S3] B2 CUDA Graph: 统一执行流 + 捕获/重放基建(2026-12-08)
+
+znn: CUDA 后端全量迁到单一非阻塞执行流(50 个 launch 位/分配/拷贝/cuBLAS 绑定),
+`Runtime::cuda_graph_begin/end/replay/cuda_synchronize` + `Tensor::copy_from` 公共 API;
+捕获期分配=图内存节点(地址跨重放稳定, free() 自动豁免)。modelkit: 推理会话
+暖机 2 轮后捕获, 重放=拷输入进暂存+整图一次提交, 捕获失败自动永久回落。
+
+| 模型/后端 | 修前(S2 后) | 修后(图重放) | 结论 |
+|---|---|---|---|
+| unifp@640 CUDA | 7.3–8.0ms | 7.2–8.8ms | **持平** |
+| yolo@128 CUDA | 2.4–2.5ms | 2.3–2.9ms | 持平 |
+| unet@128 CUDA | 1.24–1.43ms | 1.23–1.79ms | 持平 |
+
+诚实结论: S2 把 937→~400 节点后, 三模型已非 launch 受限(队列深、内核够大),
+图提交收益 ~0; 首跑 38–43ms 为捕获+实例化一次性成本。基建保留(多流/小 batch/
+动态输入场景可用)。附带修复两个真 bug: (a) `available()` 每次分配重跑
+cudaSetDevice/cudaFree/pool 属性 → 捕获作废, 改静态缓存; (b) `memset0_cuda`
+留在遗留默认流 → 与非阻塞流竞态(yolo BN 折叠的 zeros 触发, err 9~14 且逐次
+不同; 修复后三跑逐位一致)。err: 三模型全部恢复 1.1e-6~3.1e-5 确定值。
+回归: ztestkit STRICT cpu 584 + vk 1146 ALL GREEN。

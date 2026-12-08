@@ -52,14 +52,14 @@ void linear_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   /*b_transposed=*/true, ctx.precision)) {
         if (has_bias) {
             const long long total = (long long)N * OUT;
-            bias_row_k<<<(int)((total + kBlk - 1) / kBlk), kBlk>>>(
+            bias_row_k<<<(int)((total + kBlk - 1) / kBlk), kBlk, 0, znn::cuda_backend::stream()>>>(
                 dptr(y), dptr(*in[2]), total, OUT);
         }
         return;
     }
 
     const int64_t total = y.numel();
-    linear_k<<<(int)((total + kBlk - 1) / kBlk), kBlk>>>(
+    linear_k<<<(int)((total + kBlk - 1) / kBlk), kBlk, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(w),
         has_bias ? dptr(*in[2]) : nullptr,
         dptr(y), x.size(0), x.size(1), w.size(0), has_bias ? 1 : 0);

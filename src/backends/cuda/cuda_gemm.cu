@@ -76,7 +76,7 @@ __global__ void cast_f32_bf16_k(const float* x, __nv_bfloat16* y,
 bool cast_f32_f16(const float* x, __half* y, long long rows, long long cols,
                   int ld, long long bs, int batch) {
     const long long total = batch * rows * cols;
-    cast_f32_f16_k<<<(unsigned)((total + kGemmBlk - 1) / kGemmBlk), kGemmBlk>>>(
+    cast_f32_f16_k<<<(unsigned)((total + kGemmBlk - 1) / kGemmBlk), kGemmBlk, 0, znn::cuda_backend::stream()>>>(
         x, y, total, (int)rows, (int)cols, ld, bs);
     return true;
 }
@@ -84,7 +84,7 @@ bool cast_f32_f16(const float* x, __half* y, long long rows, long long cols,
 bool cast_f32_bf16(const float* x, __nv_bfloat16* y, long long rows,
                    long long cols, int ld, long long bs, int batch) {
     const long long total = batch * rows * cols;
-    cast_f32_bf16_k<<<(unsigned)((total + kGemmBlk - 1) / kGemmBlk), kGemmBlk>>>(
+    cast_f32_bf16_k<<<(unsigned)((total + kGemmBlk - 1) / kGemmBlk), kGemmBlk, 0, znn::cuda_backend::stream()>>>(
         x, y, total, (int)rows, (int)cols, ld, bs);
     return true;
 }
@@ -94,6 +94,14 @@ bool gemm_cuda(const float* A, int lda, const float* B, int ldb,
                float* C, int ldc, int M, int N, int K,
                bool b_transposed, Precision p) {
     if (!dynlib::available_cublas()) return false;
+    // cuBLAS 绑定统一执行流(一次性): 与内核/分配同流, 图捕获可整体记录
+    static const bool stream_bound = [] {
+        if (dynlib::cublas_set_stream)
+            dynlib::cublas_set_stream(dynlib::cublas_handle,
+                                      cudaStream_t(znn::cuda_backend::stream()));
+        return true;
+    }();
+    (void)stream_bound;
     const float alpha = 1.0f, beta = 0.0f;
     if (p == Precision::FP16 && dynlib::cublas_gemm_ex) {
         // 半精度副本: 读取带宽减半 + FP16 Tensor Core; 失败落到 TF32。

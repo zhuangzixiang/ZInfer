@@ -12,6 +12,7 @@
 #include <cstdint>
 
 // 前置声明: .cu 文件必须先 include operator.hpp 再 include 本文件
+struct CUstream_st;                    // cudaStream_t 的底层(全局作用域, 勿入命名空间)
 namespace znn {
 class Tensor;
 struct KernelContext;
@@ -19,6 +20,7 @@ template <class T> struct Span;
 enum class Precision : std::uint8_t;   // 定义在公共头 znn.hpp
 
 namespace cuda_backend {
+typedef CUstream_st* cuda_stream_raw;
 
 // ---- 设备管理 ----
 bool   available();                                   // 是否编入且设备可用
@@ -29,6 +31,18 @@ void   fill_f32(void* p, size_t count, float value);
 void   copy_host_to_device(void* dst, const void* src, size_t bytes);
 void   copy_device_to_host(void* dst, const void* src, size_t bytes);
 void   copy_device_to_device(void* dst, const void* src, size_t bytes);
+
+// ---- 执行流 + CUDA 图(图捕获必须在非默认流上; 单图全局槽) ----
+// stream(): 所有内核/分配/拷贝统一走此流, 捕获与手跑语义一致
+// (CUstream_st 前置声明必须在全局作用域: 命名空间内声明的是另一个类型)
+cuda_stream_raw stream();
+void   stream_synchronize();
+// 图三段式: begin → 跑一遍(记录, 输出为垃圾) → end(实例化) → replay。
+// 捕获期间的分配成为图内存节点: 地址跨重放稳定, 生命周期随图,
+// free() 对图持有的指针自动豁免(不得显式释放)。
+bool   graph_begin();
+bool   graph_end();
+bool   graph_replay();
 
 // ---- CUDA 算子内核工厂(非CUDA 构建返回 nullptr, 派发器走 CPU 兜底) ----
 // 逐元素二元

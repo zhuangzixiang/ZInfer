@@ -185,7 +185,7 @@ void binary_bcast_host(Span<const Tensor*> in, Span<Tensor*> out, int op) {
         throw std::runtime_error("znn: shapes not broadcastable");
     }
     const long long n = y.numel();
-    binary_bcast_k<<<blocks(n), kBlock>>>(dptr(a), dptr(b),
+    binary_bcast_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(dptr(a), dptr(b),
                                           dptr(y), n, m);
 }
 } // namespace
@@ -200,7 +200,7 @@ void div_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const v
                const void*) {                                                 \
         Tensor a = in[0]->is_contiguous() ? *in[0] : in[0]->clone();          \
         const long long n = out[0]->numel();                                  \
-        kname<<<blocks(n), kBlock>>>(dptr(a), dptr(*out[0]), n);       \
+        kname<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(dptr(a), dptr(*out[0]), n);       \
     }
 
 ZNN_UNARY_HOST(neg_cuda, neg_k)
@@ -225,7 +225,7 @@ void matmul_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     if (ctx.precision == Precision::FP32 && M <= 128 && N <= 128 && K <= 128) {
         dim3 block(16, 16);
         dim3 grid((N + 15) / 16, (M + 15) / 16);
-        small_gemm_k<<<grid, block>>>(dptr(a), dptr(b), dptr(y), M, K, N);
+        small_gemm_k<<<grid, block, 0, znn::cuda_backend::stream()>>>(dptr(a), dptr(b), dptr(y), M, K, N);
         return;
     }
 
@@ -239,20 +239,20 @@ void matmul_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     // 备选路径: 朴素内核(DLL 缺失时)
     dim3 block(16, 16);
     dim3 grid((N + 15) / 16, (M + 15) / 16);
-    matmul_k<<<grid, block>>>(dptr(a), dptr(b),
+    matmul_k<<<grid, block, 0, znn::cuda_backend::stream()>>>(dptr(a), dptr(b),
                               dptr(y), M, K, N);
 }
 
 // ---- 优化器 host 入口 ----
 void sgd_step_cuda(float* p, const float* g, float* vel, long long n,
                    float lr, float momentum, float wd) {
-    sgd_k<<<blocks(n), kBlock>>>(p, g, vel, n, lr, momentum, wd);
+    sgd_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(p, g, vel, n, lr, momentum, wd);
 }
 
 void adam_step_cuda(float* p, const float* g, float* m, float* v, long long n,
                     float lr, float b1, float b2, float eps, float wd, float decay,
                     float bias1, float bias2) {
-    adam_k<<<blocks(n), kBlock>>>(p, g, m, v, n, lr, b1, b2, eps, wd, decay,
+    adam_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(p, g, m, v, n, lr, b1, b2, eps, wd, decay,
                                   bias1, bias2);
 }
 
@@ -290,7 +290,7 @@ void unary_bwd_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                     const void* options) {
     const int fn = static_cast<int>(*static_cast<const unsigned char*>(options));
     const long long n = out[0]->numel();
-    unary_bwd_k<<<blocks(n), kBlock>>>(dptr(*in[0]), dptr(*in[1]),
+    unary_bwd_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(dptr(*in[0]), dptr(*in[1]),
                                        dptr(*in[2]), dptr(*out[0]),
                                        n, fn);
 }
@@ -326,7 +326,7 @@ void grad_bcast_cuda(const float* g, float* out, long long total, int rank,
         m.dims[d] = dims[d];
         m.eff[d] = eff[d];
     }
-    grad_bcast_k<<<blocks(total), kBlock>>>(g, out, total, m);
+    grad_bcast_k<<<blocks(total), kBlock, 0, znn::cuda_backend::stream()>>>(g, out, total, m);
 }
 
 // ---- GradScaler: 梯度 ×(1/s) + inf/nan 检测 ----
@@ -339,11 +339,11 @@ __global__ void grad_unscale_k(float* g, float* bad, long long n, float inv) {
 }
 
 void grad_unscale_cuda(float* g, float* bad, long long n, float inv) {
-    grad_unscale_k<<<blocks(n), kBlock>>>(g, bad, n, inv);
+    grad_unscale_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(g, bad, n, inv);
 }
 
 void memset0_cuda(void* p, size_t bytes) {
-    cudaMemset(p, 0, bytes);
+    cudaMemsetAsync(p, 0, bytes, stream());
 }
 
 } // namespace cuda_backend

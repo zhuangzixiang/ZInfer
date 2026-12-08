@@ -46,7 +46,7 @@ void embedding_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const Tensor& w = *in[0];
     const Tensor& idx = *in[1];
     const int64_t D = w.size(1);
-    embedding_k<<<blocks3(idx.numel() * D), kBlk3>>>(dptr(w), dptr_i64(idx), dptr(*out[0]),
+    embedding_k<<<blocks3(idx.numel() * D), kBlk3, 0, znn::cuda_backend::stream()>>>(dptr(w), dptr_i64(idx), dptr(*out[0]),
         idx.numel(), D, w.numel() / D);
 }
 
@@ -116,7 +116,7 @@ void transpose_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> ou
         m.de[d] = (d == d0) ? y.strides()[d1]
                             : (d == d1 ? y.strides()[d0] : y.strides()[d]);
     }
-    strided_copy_k<<<blocks3(x.numel()), kBlk3>>>(
+    strided_copy_k<<<blocks3(x.numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(y), x.numel(), m);
 }
 
@@ -131,7 +131,7 @@ void strided_copy_cuda(const float* src, float* dst, int rank,
         m.se[d] = ss[d];
         m.de[d] = ds[d];
     }
-    strided_copy_k<<<blocks3(total), kBlk3>>>(src, dst, total, m);
+    strided_copy_k<<<blocks3(total), kBlk3, 0, znn::cuda_backend::stream()>>>(src, dst, total, m);
 }
 
 void permute_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
@@ -154,7 +154,7 @@ void permute_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         m.se[d] = x.strides()[d];
         m.de[d] = y.strides()[inv[d]];
     }
-    strided_copy_k<<<blocks3(x.numel()), kBlk3>>>(
+    strided_copy_k<<<blocks3(x.numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(x), dptr(y), x.numel(), m);
 }
 
@@ -175,7 +175,7 @@ void slice_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         m.se[d] = x.strides()[d];
         m.de[d] = y.strides()[d];
     }
-    strided_copy_k<<<blocks3(y.numel()), kBlk3>>>(
+    strided_copy_k<<<blocks3(y.numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(x) + o->begin * x.strides()[dim],
         dptr(y), y.numel(), m);
 }
@@ -189,7 +189,7 @@ void cat_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     for (size_t i = 0; i < in.size(); ++i) {
         const Tensor x = in[i]->is_contiguous() ? *in[i] : in[i]->clone();
         // 沿 dim 的偏移体现在 base pointer
-        strided_copy_k<<<blocks3(x.numel()), kBlk3>>>(
+        strided_copy_k<<<blocks3(x.numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
             dptr(x), dptr(y) + offset * y.strides()[dim],
             x.numel(), make_copy_map(x, y));
         offset += x.size(dim);
@@ -209,7 +209,7 @@ void stack_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
             m.se[d] = x.strides()[d];
             m.de[d] = y.strides()[d < dim ? d : d + 1];      // 输出多一维
         }
-        strided_copy_k<<<blocks3(x.numel()), kBlk3>>>(
+        strided_copy_k<<<blocks3(x.numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
             dptr(x),
             dptr(y) + static_cast<int64_t>(i) * y.strides()[dim],
             x.numel(), m);
@@ -224,7 +224,7 @@ __global__ void arange_k(float* y, int64_t n) {
 
 void arange_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*> out,
                  const void*) {
-    arange_k<<<blocks3(out[0]->numel()), kBlk3>>>(
+    arange_k<<<blocks3(out[0]->numel()), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(*out[0]), out[0]->numel());
 }
 
@@ -332,7 +332,7 @@ void layer_norm_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         const int64_t d = x.size(-1);
         const int64_t n_rows = x.numel() / d;
         layer_norm_k<<<static_cast<unsigned>(n_rows), kBlk3,
-                       2 * kBlk3 * sizeof(float)>>>(
+                       2 * kBlk3 * sizeof(float), znn::cuda_backend::stream()>>>(
             dptr(x), dptr(*in[1]), dptr(*in[2]),
             dptr(*out[0]), n_rows, d, static_cast<float>(o->eps));
         return;
@@ -348,10 +348,10 @@ void layer_norm_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     groups *= m.inner;              // 组数 = outer × inner(gi = o*inner + i)
     Tensor xc = x.is_contiguous() ? x : x.clone();       // 异步池流序释放, 局部安全
     if(m.inner>=1024) {
-        layer_norm_spatial_k<<<(unsigned)((groups+31)/32),dim3(32,8)>>>(dptr(xc),dptr(*in[1]),dptr(*in[2]),dptr(*out[0]),groups,m,float(o->eps));
+        layer_norm_spatial_k<<<(unsigned)((groups+31)/32),dim3(32,8), 0, znn::cuda_backend::stream()>>>(dptr(xc),dptr(*in[1]),dptr(*in[2]),dptr(*out[0]),groups,m,float(o->eps));
         return;
     }
-    layer_norm_dim_k<<<(unsigned)((groups + 7) / 8), dim3(32, 8)>>>(
+    layer_norm_dim_k<<<(unsigned)((groups + 7) / 8), dim3(32, 8), 0, znn::cuda_backend::stream()>>>(
         dptr(xc), dptr(*in[1]), dptr(*in[2]), dptr(*out[0]), groups, m,
         (float)o->eps);
 }
@@ -423,7 +423,7 @@ void batch_norm2d_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out
     const BatchNormOptions* o = static_cast<const BatchNormOptions*>(options);
     const Tensor& x = *in[0];
     const int C = x.size(1);
-    batch_norm2d_k<<<C, kBlk3, kBlk3 * sizeof(float)>>>(
+    batch_norm2d_k<<<C, kBlk3, kBlk3 * sizeof(float), znn::cuda_backend::stream()>>>(
         dptr(x), dptr(*in[1]), dptr(*in[2]),
         dptr(*in[3]), dptr(*in[4]),
         dptr(*out[0]), x.size(0), C, x.size(2), x.size(3),
@@ -512,7 +512,7 @@ __global__ void embedding_grad_k(const float* g, const long long* idx, float* dw
 
 void embedding_grad_cuda(const float* g, const long long* idx, float* dw,
                          long long total, int D) {
-    embedding_grad_k<<<blocks3(total), kBlk3>>>(g, idx, dw, total, D);
+    embedding_grad_k<<<blocks3(total), kBlk3, 0, znn::cuda_backend::stream()>>>(g, idx, dw, total, D);
 }
 
 void attention_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
@@ -529,7 +529,7 @@ void attention_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> ou
     const bool causal = options && static_cast<const Options*>(options)->causal;
     if (L <= 64 && D <= 128 && bh * L * D <= (1 << 20)) {
         const int64_t total = bh * L * D;
-        attn_fused_small_k<<<(unsigned)((total + kBlk3 - 1) / kBlk3), kBlk3>>>(
+        attn_fused_small_k<<<(unsigned)((total + kBlk3 - 1) / kBlk3), kBlk3, 0, znn::cuda_backend::stream()>>>(
             dptr(q), dptr(k), dptr(v), dptr(y), total, L, D, scale,
             causal ? 1 : 0);
         return;
@@ -544,7 +544,7 @@ void attention_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> ou
                           dptr(p), L, (int64_t)L * L,
                           L, L, D, (int)bh,
                           /*b_transposed=*/true, ctx.precision)) {
-        attn_softmax_k<<<(unsigned)((bh * L + kBlk3 - 1) / kBlk3), kBlk3>>>(
+        attn_softmax_k<<<(unsigned)((bh * L + kBlk3 - 1) / kBlk3), kBlk3, 0, znn::cuda_backend::stream()>>>(
             dptr(p), bh * L, L, scale);
         if (gemm_batched_cuda(dptr(p), L, (int64_t)L * L,
                               dptr(v), D, (int64_t)L * D,
@@ -557,11 +557,11 @@ void attention_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> ou
 
     // 兜底: 朴素内核(cuBLAS 缺失或 GEMM 失败)
     const int64_t ns = bh * L * L, no = bh * L * D;
-    attn_scores_k<<<(unsigned)((ns + kBlk3 - 1) / kBlk3), kBlk3>>>(
+    attn_scores_k<<<(unsigned)((ns + kBlk3 - 1) / kBlk3), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(q), dptr(k), dptr(p), ns, L, D, scale);
-    attn_softmax_k<<<(unsigned)((bh * L + kBlk3 - 1) / kBlk3), kBlk3>>>(
+    attn_softmax_k<<<(unsigned)((bh * L + kBlk3 - 1) / kBlk3), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(p), bh * L, L, 1.f);   // naive 分数已缩放
-    attn_output_k<<<(unsigned)((no + kBlk3 - 1) / kBlk3), kBlk3>>>(
+    attn_output_k<<<(unsigned)((no + kBlk3 - 1) / kBlk3), kBlk3, 0, znn::cuda_backend::stream()>>>(
         dptr(p), dptr(v), dptr(y), no, L, D);
 }
 

@@ -715,6 +715,20 @@ Tensor Tensor::permute(std::initializer_list<int64_t> dims) const {
 
 // ============================================================ 设备/拷贝
 
+void Tensor::copy_from(const Tensor& src) {
+    require(impl_, "empty tensor");
+    require(src.impl_, "empty src");
+    require(impl_->device == src.impl_->device && impl_->dtype == src.impl_->dtype,
+            "copy_from: device/dtype mismatch");
+    require(impl_->shape == src.impl_->shape, "copy_from: shape mismatch");
+    Tensor s = src.impl_->is_contiguous() ? src : src.clone();
+    device_copy_d2d(impl_->device,
+                    static_cast<char*>(impl_->storage->data()) + impl_->offset * dtype_size(impl_->dtype),
+                    static_cast<const char*>(s.impl_->storage->data())
+                        + s.impl_->offset * dtype_size(s.impl_->dtype),
+                    impl_->nbytes());
+}
+
 Tensor Tensor::to_device(Device device) const {
     require(impl_, "empty tensor");
     if (impl_->device == device) {
@@ -909,6 +923,36 @@ void Runtime::set_cpu_threads(int n) {
     omp_set_num_threads(n);
 #endif
     Eigen::setNbThreads(n);
+}
+
+bool Runtime::cuda_graph_begin() {
+#if defined(ZNN_CUDA)
+    return ZNN_CUDA_K(graph_begin)();
+#else
+    return false;
+#endif
+}
+
+bool Runtime::cuda_graph_end() {
+#if defined(ZNN_CUDA)
+    return ZNN_CUDA_K(graph_end)();
+#else
+    return false;
+#endif
+}
+
+bool Runtime::cuda_graph_replay() {
+#if defined(ZNN_CUDA)
+    return ZNN_CUDA_K(graph_replay)();
+#else
+    return false;
+#endif
+}
+
+void Runtime::cuda_synchronize() {
+#if defined(ZNN_CUDA)
+    ZNN_CUDA_K(stream_synchronize)();
+#endif
 }
 
 bool Runtime::device_available(Device device) {
