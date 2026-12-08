@@ -350,3 +350,14 @@ OMP 保留开启: 后续 mean/LN/Eigen 内核线程化依赖它。
 修后全后端: unifp@640 cpu ~175ms / cuda 17.9ms / vk 34–38ms;yolo@128 cpu ~11ms / cuda 5.0ms / vk 7.3ms。
 **新榜首: attention 48.9%**(CPU 侧组合 Eigen matmul)—— 下一刀; mean 余量 30.3%(疑 per-call pd 创建,
 pd 缓存候选)。
+
+## [C0'] 三模型 CPU 占位复测(2026-12-08, C2' 修后, ZNN_PROFILE_FILE)
+
+| 模型 | wall/前向 | 占位结构 |
+|---|---|---|
+| yolov8n@128 | ~12.5ms | conv2d 44.7% · **BN 复合(sub+add+div+sqrt+mul)≈44%** · silu 9.1% |
+| unet_smp@128 | ~16ms | conv2d 65.3% · **BN 复合≈25%** · relu 3.2% · 其余分散 |
+| unifp@640 | ~175ms | **attention 48.9%(2 次/前向, ~160ms)** · mean 30.3%(127 次) · conv 10.8% · elementwise ~8% |
+
+注: attention 行为含嵌套派发的 inclusive 口径(组合 matmul/softmax 单列行会重复计入分母),
+按 wall 校正后 attention ≈ 160/175 = 真实主导项。yolo/unet 无 mean/attention, 结构以 conv+BN 为主。
