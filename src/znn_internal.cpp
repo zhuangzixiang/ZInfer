@@ -10,6 +10,8 @@
 #include "autograd.hpp"
 #include "op_dispatcher.hpp"
 #include "operators/shared.hpp"
+#include "cpu_parallel.hpp"   // omp(C1.2 线程统一, _OPENMP 门控)
+#include <Eigen/Core>
 #include <cstring>
 #include <type_traits>
 
@@ -899,6 +901,15 @@ thread_local bool grad_enabled_flag = true;
 }
 
 bool Runtime::cpu_onednn_available() { return dynlib::onednn::available_onednn(); }
+
+void Runtime::set_cpu_threads(int n) {
+    if (n < 1) return;
+#ifdef _OPENMP
+    // znn OMP 区与 dnnl.dll 共享 vcomp140 运行时, 一处设置两端生效
+    omp_set_num_threads(n);
+#endif
+    Eigen::setNbThreads(n);
+}
 
 bool Runtime::device_available(Device device) {
     if (device == Device::CPU) {

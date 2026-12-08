@@ -327,3 +327,10 @@ profile 修复: CSV key 分隔符 ','→';'(原与列分隔冲突)。
 C0 已证 mean 占 87.8% 而 mean 走 ref 无 omp 区;小算子(silu/add/mul)region 在 x64 grain=0
 默认下全线程启动, 线程开销>计算 —— 该回归由 C1.2(x64 默认 grain + 线程统一)收口。
 OMP 保留开启: 后续 mean/LN/Eigen 内核线程化依赖它。
+
+## [C1.2] 线程统一(2026-12-08)
+
+新增公共 API `Runtime::set_cpu_threads(n)`: 一口配置 znn OMP 区(与 dnnl.dll 共享 vcomp140,
+一处生效两端)+ Eigen GEMM;ZNN_CPU_GRAIN 默认粒度统一 32768 元素/worker(原 x64=0 恒满线程)。
+实测: **±0**(762–818ms 波动内)—— C0 已证 mean 占 87.8% 且走单线程 ref,
+线程项在其修复(C2')前为二阶量。API 已导出(dumpbin 验证), modelkit cpu_threads 可直接接入。

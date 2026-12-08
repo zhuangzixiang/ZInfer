@@ -65,6 +65,8 @@ namespace onednn {
 bool available_onednn();
 extern dnnl_engine_t cached_engine;   // available() 成功后一次性创建, 常驻
 extern dnnl_stream_t cached_stream;
+// 线程控制: oneDNN 无公共 setter; 它与 znn 共享 vcomp140 OMP 运行时,
+// 由 Runtime::set_cpu_threads 的 omp_set_num_threads 一并约束。
 // ZNN_NO_ONEDNN="eltwise,gemm,...": 按家族禁用(排查/对拍用); 空串=全禁
 bool family_off(const char* family);
 extern decltype(&dnnl_engine_create)  engine_create;

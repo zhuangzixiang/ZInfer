@@ -63,6 +63,9 @@ class ZNN_API Runtime {
 public:
     static bool device_available(Device dev);   // 后端是否编入且可用(编译开关决定)
     static bool cpu_onednn_available();         // runtime dependency loaded; individual operators may still fall back
+    // CPU 线程一口配置: 同时作用于 znn OMP 并行区 / Eigen GEMM / oneDNN 内部线程
+    // (n<=0 忽略; 不调用则三者各自默认=硬件线程数)
+    static void set_cpu_threads(int n);
     static void set_grad_enabled(bool yes);     // false = 全局暂停建图(验证/推理段)
     static bool grad_enabled();
     static void set_precision(Precision p);     // GEMM 精度(仅 GPU 后端生效)
@@ -256,12 +259,16 @@ public:
     // Portable optimizer checkpoint (parameters themselves are saved separately).
     void save_state(const std::string& path) const;
     void load_state(const std::string& path);
+    // 修改学习率不重置动量/步数；load_state 恢复保存值，显式覆盖应在加载后调用。
+    void set_learning_rate(double lr);
+    virtual double learning_rate() const;
 
     const std::vector<Tensor>& params() const { return params_; }  // 只读检视
 
 protected:
     friend class GradScaler;    // unscale 需直接遍历并修改参数梯度
     Optimizer() = default;
+    virtual void update_learning_rate(double lr);
     virtual void export_state(std::vector<Tensor>& tensors, int64_t& step,
                               OptimParam& param, int& kind) const;
     virtual void import_state(const std::vector<Tensor>& tensors, int64_t step,
