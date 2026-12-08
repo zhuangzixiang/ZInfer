@@ -292,3 +292,18 @@ LN 小于 0.1ms 属可接受. Metal 端由用户 Mac 构建后跑同 zbench 补�
 
 结论:放置最优解按访问模式分化(CNN 逐算子往返 vs GEMM 流式),默认
 维持原策略;CNN/推理类负载设 ZNN_VK_LOCAL=1。ztestkit 339 两种放置均绿。
+
+## [C0] 算子级 profile(2026-12-08, ZNN_PROFILE_FILE, unifp@640 图, 13 次前向累计)
+
+| 后端 | 前向均值 | 占比前五(host 侧) |
+|---|---|---|
+| CPU(dnnl 在位) | ~780ms | **mean 87.8%** · conv2d 4.9% · attention 2.4% · silu 0.9% · add 0.9% |
+| Vulkan | ~40ms(稳态) | mul 16.5% · add 15.8% · mean 15.2% · conv2d 9.9% · div 8.0%(host 提交口径) |
+| CUDA | ~17ms | conv2d 83.3% · linear 3.4% · mean 3.1% · silu 2.7% · add 1.9% |
+
+**结论(C 系列优先级据此修订)**:
+1. CPU 瓶颈不是 conv 而是 **mean(dim=1) 通道归约**(LN 复合组件, 1652 次调用占 87.8%)——
+   C 系列第一优先改为 mean/reduce CPU 内核(oneDNN reduce 布局适配或 tiled 归并), conv_fused 降级其后;
+2. CUDA 分布符合预期(conv 主导), 无异常;
+3. VK 为 host 提交口径(延迟提交模式含 flush 等待), 设备侧归因需 GPU timeline, 表内仅作相对参考。
+profile 修复: CSV key 分隔符 ','→';'(原与列分隔冲突)。

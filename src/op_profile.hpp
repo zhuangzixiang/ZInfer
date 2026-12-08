@@ -23,11 +23,12 @@ struct Stats {
     Stats() { if(const char* p=std::getenv("ZNN_PROFILE_FILE")) path=p; }
     ~Stats() {
         if(path.empty())return;
+        // key 内部分隔符为 ';'(device;op;shapes), 保证 CSV 列对齐
         std::ofstream f(path);
-        f<<"device,operator,input_shapes,calls,host_total_ms,host_max_ms\n";
+        f<<"key,calls,host_total_ms,host_max_ms\n";
         for(const auto& e:rows)f<<e.first<<','<<e.second.calls<<','<<e.second.total<<','<<e.second.maximum<<'\n';
         std::ofstream trace(path+".events.csv");
-        trace<<"sequence,parent,device,operator,input_shapes,host_ms\n";
+        trace<<"sequence,parent,key,host_ms\n";
         for(const auto& e:events)trace<<e<<'\n';
     }
 };
@@ -45,7 +46,7 @@ public:
         active=true;if(!s.path.empty())owner=&s;
         static std::atomic<uint64_t> next{0};sequence=++next;
         previous=current_operator;
-        std::ostringstream k;k<<int(inputs[0]->device())<<','<<op<<',';
+        std::ostringstream k;k<<int(inputs[0]->device())<<';'<<op<<';';
         for(size_t i=0;i<inputs.size();++i){if(i)k<<';';for(int64_t d=0;d<inputs[i]->dim_count();++d){if(d)k<<'x';k<<inputs[i]->size(d);}}
         key=k.str();current_operator=std::to_string(sequence)+":"+key;
         for(auto& c:current_operator)if(c==',')c='|';
