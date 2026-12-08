@@ -416,3 +416,22 @@ yolo@128 cpu 5.8–6.5 / cuda 2.4 / vk 4.9–5.1ms; unet@128 cpu 10.1–11.8 / c
 图走查本身 ~5ms。783 算子调用/前向, 修后构成: conv2d 46ms(86 次)/mean 24.5(118)/attention 17(2)/
 elementwise 家族 45.7ms(sub 10.7+silu 9.3+add 7.9+sqrt 7.8+mul 5.9+div 3.9+sigmoid 0.2, 525 次)/
 其余 ~9。下一候选: elementwise 融合(最大块)与 conv blocked layout(A4)。
+
+## [S1] conv+BN 推理折叠(加载期图变换, 2026-12-08)
+
+模型: Inference 会话首跑时 CloneForInference(权重 detach)→ FoldConvBatchNorm:
+s=γ/√(σ²+ε) 烘进 conv(w'=w·s, b'=(b−μ)·s+β), BN 节点从图里消失; 仅"conv 输出单消费者
+直连 BN"折叠, 训练路径(program_ 原图+统计更新)不受影响。零新内核, 全后端生效。
+
+| 模型/后端 | 修前(A3 后基线) | 修后 | 加速 |
+|---|---|---|---|
+| yolo@128 CPU | 5.8–6.5ms | **4.5–5.4ms** | ~1.25× |
+| yolo@128 CUDA | 2.4ms | 2.4–2.5ms | 持平(BN 已单算子) |
+| yolo@128 VK | 4.9–5.1ms | 4.9–5.5ms | 持平 |
+| unet@128 CPU | 10.1–11.8ms | **7.9–9.0ms** | ~1.3× |
+| unet@128 CUDA | 1.3ms | 1.24–1.43ms | ~1.05× |
+| unet@128 VK | 6.5–8.3ms | 6.3–7.1ms | ~1.1× |
+
+err: yolo 3.1e-5(基线 3.2e-5)/unet 1.4e-5(基线 2.0e-5)——折叠等价变换范围内;
+unifp 无 BN 不受影响(124–133ms 不变)。训练路径回归: yolo 2 steps loss 6.70→4.42,
+resume_loss_error=0, loaded_znn_train_ok=true。
