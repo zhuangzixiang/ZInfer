@@ -170,7 +170,11 @@ else()
     )
 endif()
 target_include_directories(znn PUBLIC include PRIVATE src third_party/eigen
-    third_party/onednn/include third_party/vulkan/include)
+    third_party/onednn/include)
+if(ZNN_VULKAN AND NOT ANDROID)
+    # Android 用 NDK sysroot 自带 vulkan 头(第三方头是 Windows 版)
+    target_include_directories(znn PRIVATE third_party/vulkan/include)
+endif()
 if(ZNN_CUDA AND CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES)
     # dynlib.hpp is included by ordinary C++ translation units as well as
     # .cu files; expose the CUDA headers to those host compilations.
@@ -201,7 +205,9 @@ if(MSVC)
     target_compile_options(znn PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
 endif()
 # Apple Clang 需要外部 libomp；Mac 默认启用，显式关闭仅用于回退对照。
-if(MSVC AND NOT ZNN_CUDA)
+# CUDA 构建恢复 OpenMP: 当年 0xC0000409 系静态库场景(见 BENCH/DEVLOG),
+# DLL 形态经 C1.1 稳定性验证通过; znn 自研 CPU 内核(LN tiled/Eigen/elementwise)依赖它多线程。
+if(MSVC)
     target_compile_options(znn PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/openmp>")
 elseif(APPLE)
     option(ZNN_APPLE_OPENMP "Enable multithreaded CPU kernels on Apple (requires libomp)" ON)
@@ -209,10 +215,11 @@ elseif(APPLE)
         find_package(OpenMP REQUIRED COMPONENTS CXX)
         target_link_libraries(znn PRIVATE OpenMP::OpenMP_CXX)
     endif()
-elseif(NOT APPLE)
+elseif(NOT APPLE AND NOT ANDROID)
     find_package(OpenMP REQUIRED)
     target_link_libraries(znn PRIVATE OpenMP::OpenMP_CXX)
 endif()
+# Android(NDK): 无 OpenMP 运行时, CPU 内核单线程构建
 
 # Eigen: 唯一三方依赖(header-only), kernels[CPU] 快速内核使用
 
@@ -237,6 +244,9 @@ if(ZNN_BUILD_TESTS)
     target_include_directories(znn_test PRIVATE src)
     target_link_libraries(znn_test PRIVATE znn)
     add_test(NAME smoke COMMAND znn_test)
+    add_executable(upsample_gradient_test tests/upsample_gradient.cpp)
+    target_link_libraries(upsample_gradient_test PRIVATE znn)
+    add_test(NAME upsample_gradient COMMAND upsample_gradient_test)
 
     add_executable(znn_bench tests/bench.cpp)
     target_link_libraries(znn_bench PRIVATE znn)

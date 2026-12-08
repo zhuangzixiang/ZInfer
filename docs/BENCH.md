@@ -319,3 +319,11 @@ profile 修复: CSV key 分隔符 ','→';'(原与列分隔冲突)。
 | 成对部署(oneDNN 生效) | **0.69–0.73s** | **5.9×** |
 
 部署态全后端: unifp@640 cpu 0.69s / cuda 16.6ms / vk 34.6ms;yolo@128 cpu 9.1ms / cuda 4.7ms / vk 6.9ms。
+
+## [C1.1] OMP 回归 CUDA 构建(2026-12-08)
+
+`CMakeLists` 去除 `NOT ZNN_CUDA` 门控(DLL 形态)。结果: **稳定性通过**(连续 3 次 CPU 前向零崩溃,
+历史 0xC0000409 系静态库场景不复现);**性能 ±0**(689–726ms → 705–760ms, 微降 ~3%):
+C0 已证 mean 占 87.8% 而 mean 走 ref 无 omp 区;小算子(silu/add/mul)region 在 x64 grain=0
+默认下全线程启动, 线程开销>计算 —— 该回归由 C1.2(x64 默认 grain + 线程统一)收口。
+OMP 保留开启: 后续 mean/LN/Eigen 内核线程化依赖它。
