@@ -376,3 +376,18 @@ pd 缓存候选)。
 | unet@128 CPU | 13.6–17.6ms | **12.2–14.0ms** | 1.2× |
 
 err 全部维持 ~2e-5; unifp 无 BN 不受影响。附带收益: 5 算子→1 算子的派发/启动开销在 GPU 后端同样生效。
+
+## [A2] attention CPU: oneDNN sgemm + 行并行 softmax(2026-12-08)
+
+诊断链: 裸探针 [1,4,1600,64] 86ms;分段计时证实 GEMM 仅 12.5ms、**串行 softmax 行循环 54ms**;
+线程扩展性 1.46× 复核。修法: 两次 dense 乘法优先 onednn::gemm(dnnl_sgemm 行主序,
+库缺失回落 Eigen), scale 并入 softmax 首遍, 行间 omp 并行(cpu_workers)。
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 裸 attention [1,4,1600,64] | 86.1ms | **13.8–16.3ms(6×)** |
+| unifp 图内 attention([1,4,400,64]×2/前向) | 16.8ms/前向 | **0.8ms/前向(21×)** |
+| unifp@640 CPU 端到端 | 165–190ms | 170–187ms(Δ~10ms, 噪声带内) |
+
+err 1.1–4.3e-5 不变。端到端未随动的原因(诚实记录): 图内 attention 形状 L=400 本就只 ~17ms,
+占比被 profile 通胀高估; 当前 CPU 墙上真实大头 = **mean(127 次/前向 × ~1ms/次)** → A3。

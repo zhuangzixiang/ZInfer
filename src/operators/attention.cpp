@@ -3,6 +3,8 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#include "backends/onednn/onednn.hpp"
+#include "cpu_parallel.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
@@ -87,8 +89,9 @@ static void attention_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
     }
 }
 
-// CPU 快速路径: 保留逐行 softmax 与 causal 语义, 将两次 dense 乘法交给
-// Eigen。reference 内核仍保留用于对拍和强制参考模式。
+// CPU 快速路径: 保留逐行 softmax 与 causal 语义, 两次 dense 乘法优先交
+// oneDNN sgemm(线程化优化内核, 大 L 下数倍于单核 Eigen), 库不可用时回落 Eigen。
+// reference 内核仍保留用于对拍和强制参考模式。
 static void attention_cpu(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                           const void* options) {
     const AttentionOptions* oc = static_cast<const AttentionOptions*>(options);
@@ -107,29 +110,44 @@ static void attention_cpu(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
             const float* kp = k.data<float>() + ((b * H + h) * L) * D;
             const float* vp = v.data<float>() + ((b * H + h) * L) * D;
             float* op = y.data<float>() + ((b * H + h) * L) * D;
-            Eigen::Map<const Matrix> Q(qp, L, D);
-            Eigen::Map<const Matrix> K(kp, L, D);
-            Eigen::Map<const Matrix> V(vp, L, D);
-            Eigen::Map<Matrix> S(s.data(), L, L);
-            Eigen::Map<Matrix> P(p.data(), L, L);
-            S.noalias() = (Q * K.transpose()) * scale;
+            // S = Q @ K^T(行主序 ld=D; trans_b=true 把 [L,D] 的 K 用作 [D,L])
+            if (!onednn::gemm(qp, int(D), kp, int(D), s.data(), int(L), int(L), int(L),
+                              int(D), true)) {
+                Eigen::Map<const Matrix> Q(qp, L, D);
+                Eigen::Map<const Matrix> K(kp, L, D);
+                Eigen::Map<Matrix> S(s.data(), L, L);
+                S.noalias() = Q * K.transpose();
+            }
             if (oc->causal) {
                 for (int64_t i = 0; i < L; ++i)
                     for (int64_t j = i + 1; j < L; ++j)
-                        S(i, j) = -3.4e38f;
+                        s[i * L + j] = -3.4e38f;
             }
+            // 缩放并入行 softmax(免单独一遍); 行间独立, 大 L 时并行
+            const int at = cpu_workers(L * L * 4, L);
+            #pragma omp parallel for num_threads(at) if(at > 1)
             for (int64_t i = 0; i < L; ++i) {
-                float m = S(i, 0);
-                for (int64_t j = 1; j < L; ++j) m = std::max(m, S(i, j));
+                float m = -3.4e38f;
+                for (int64_t j = 0; j < L; ++j) {
+                    s[i * L + j] *= scale;
+                    m = std::max(m, s[i * L + j]);
+                }
                 float z = 0.f;
                 for (int64_t j = 0; j < L; ++j) {
-                    P(i, j) = std::exp(S(i, j) - m);
-                    z += P(i, j);
+                    p[i * L + j] = std::exp(s[i * L + j] - m);
+                    z += p[i * L + j];
                 }
-                for (int64_t j = 0; j < L; ++j) P(i, j) /= z;
+                const float inv = 1.f / z;
+                for (int64_t j = 0; j < L; ++j) p[i * L + j] *= inv;
             }
-            Eigen::Map<Matrix> O(op, L, D);
-            O.noalias() = P * V;
+            // O = P @ V
+            if (!onednn::gemm(p.data(), int(L), vp, int(D), op, int(D), int(L), int(D),
+                              int(L), false)) {
+                Eigen::Map<const Matrix> P(p.data(), L, L);
+                Eigen::Map<const Matrix> V(vp, L, D);
+                Eigen::Map<Matrix> O(op, L, D);
+                O.noalias() = P * V;
+            }
         }
     }
 }
