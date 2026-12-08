@@ -134,6 +134,13 @@ public:
     static Tensor batch_norm(const Tensor& x, const Tensor& w, const Tensor& b,
                              const Tensor& mean, const Tensor& var, double eps);
 
+    // ---- 层归一(沿 dim 归一化+仿射, w/b 为归一化维长度; dim=-1 末维) ----
+    static Tensor layer_norm(const Tensor& x, const Tensor& w, const Tensor& b,
+                             double eps, int64_t dim = -1);
+    // 层归一+silu 融合变体(CPU/Metal 融合内核, 其余后端=silu(layer_norm) 组合)
+    static Tensor layer_norm_silu(const Tensor& x, const Tensor& w, const Tensor& b,
+                                  double eps, int64_t dim = -1);
+
 public:
     // ---- 元信息 ----
     const Shape& shape()     const;

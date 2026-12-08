@@ -435,3 +435,22 @@ s=γ/√(σ²+ε) 烘进 conv(w'=w·s, b'=(b−μ)·s+β), BN 节点从图里消
 err: yolo 3.1e-5(基线 3.2e-5)/unet 1.4e-5(基线 2.0e-5)——折叠等价变换范围内;
 unifp 无 BN 不受影响(124–133ms 不变)。训练路径回归: yolo 2 steps loss 6.70→4.42,
 resume_loss_error=0, loaded_znn_train_ok=true。
+
+## [S2] LN 复合接通(B1 首刀: 11 节点→1, 2026-12-08)
+
+unifp 图内 59 个 LN 实例是手工组合(μ/c=sub/v=mul/σ²=mean/add ε/sqrt/div/mul(γ)/add(β)
+[→silu], 937 节点图的 60%)。modelkit 推理副本新增 FoldLayerNormComposite: 按"消费关系
+反查"精确匹配(div 的另一乘数必须是 {1,C,1,1} reshape 等), 折为 layernorm(_silu) 节点;
+znn 侧补 Tensor::layer_norm/layer_norm_silu 公共静态(原有内部 apply 的接线, 与 A1 同款)。
+GPU 收益主要来自节点数大减(launch 结构开销), CPU 来自单遍融合内核。
+
+| 模型/后端 | 修前(S1 后) | 修后 | 加速 |
+|---|---|---|---|
+| unifp@640 CPU | 124–160ms | **98.5–108ms** | **1.35×** |
+| unifp@640 CUDA | 17.3–18.5ms | **7.3–8.0ms** | **2.3×** |
+| unifp@640 VK | 32.9–34.7ms | **22.0–22.6ms** | **1.55×** |
+| yolo/unet | — | 不变(无 LN) | — |
+
+err: unifp 1.0–3.3e-5(同量级); 937→约 400 节点。回归: ztestkit STRICT cpu 584 ALL GREEN。
+调试插曲(记录): 通配按名拾 reshape 会被别的活 reshape 抢先 → 改为从 div/mul 消费关系反查;
+mul(c,c) 按位计数使 c 的使用数=3 而非 2。

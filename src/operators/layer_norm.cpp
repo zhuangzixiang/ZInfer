@@ -235,4 +235,15 @@ Tensor layer_norm_silu_apply(const Tensor& x,const Tensor& w,const Tensor& b,dou
     return OpDispatcher::instance().run(&op,{ins,3},&o);
 }
 
+// 公共静态入口(图执行器经此走原生算子; 与 A1 batch_norm 同一接线样式)
+Tensor Tensor::layer_norm(const Tensor& x, const Tensor& w, const Tensor& b,
+                          double eps, int64_t dim) {
+    return layer_norm_apply(x, w, b, eps, dim);
+}
+
+Tensor Tensor::layer_norm_silu(const Tensor& x, const Tensor& w, const Tensor& b,
+                               double eps, int64_t dim) {
+    return layer_norm_silu_apply(x, w, b, eps, dim);
+}
+
 } // namespace znn
