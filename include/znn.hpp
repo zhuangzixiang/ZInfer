@@ -130,6 +130,10 @@ public:
     static Tensor attention(const Tensor& q, const Tensor& k,
                             const Tensor& v, bool causal = false);
 
+    // ---- 批归一(推理态; x 4D NCHW, w/b/mean/var 为 [C]) ----
+    static Tensor batch_norm(const Tensor& x, const Tensor& w, const Tensor& b,
+                             const Tensor& mean, const Tensor& var, double eps);
+
 public:
     // ---- 元信息 ----
     const Shape& shape()     const;

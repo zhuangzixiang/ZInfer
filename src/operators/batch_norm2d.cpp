@@ -136,4 +136,10 @@ Tensor batch_norm2d_apply(const Tensor& x, const Tensor& w, const Tensor& b,
                                         Span<const Tensor*>(ins, 5), &o);
 }
 
+Tensor Tensor::batch_norm(const Tensor& x, const Tensor& w, const Tensor& b,
+                          const Tensor& mean, const Tensor& var, double eps) {
+    Tensor m = mean, v = var;   // apply 形参为可更新引用(推理态不更新)
+    return batch_norm2d_apply(x, w, b, m, v, eps, 0.0, false);
+}
+
 } // namespace znn

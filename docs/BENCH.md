@@ -361,3 +361,18 @@ pd 缓存候选)。
 
 注: attention 行为含嵌套派发的 inclusive 口径(组合 matmul/softmax 单列行会重复计入分母),
 按 wall 校正后 attention ≈ 160/175 = 真实主导项。yolo/unet 无 mean/attention, 结构以 conv+BN 为主。
+
+## [A1] BN 接通: 图执行器 batchnorm 节点改走 znn 原生算子(2026-12-08)
+
+根因: modelkit GraphProvider 的 batchnorm 节点是 inline 组合实现(sub/div/sqrt/mul/add
+5 次内存往返), 从未经过 znn batch_norm2d 算子; znn 侧补 `Tensor::batch_norm(x,w,b,mean,var,eps)`
+公共静态(算子 SB2 起全后端原生), 图执行器推理分支改调单算子(训练分支保留组合=统计更新+建图)。
+
+| 模型/后端 | 修前 | 修后 | 加速 |
+|---|---|---|---|
+| yolo@128 CPU | 10.0–13.8ms | **4.7–5.9ms** | **2.2×** |
+| yolo@128 CUDA | 4.7–5.2ms | **2.4–2.8ms** | 1.9× |
+| yolo@128 VK | 6.8–7.4ms | **5.0–5.5ms** | 1.3× |
+| unet@128 CPU | 13.6–17.6ms | **12.2–14.0ms** | 1.2× |
+
+err 全部维持 ~2e-5; unifp 无 BN 不受影响。附带收益: 5 算子→1 算子的派发/启动开销在 GPU 后端同样生效。
