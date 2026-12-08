@@ -24,7 +24,7 @@
 |---|---|---|---|
 | CPU | @640 2.8s / @320 1.14s | **@640 0.4–0.6s / @320 0.10–0.15s**(C1–C3) | torch 的 2–3×;C4/布局改造后 1–1.5× |
 | Vulkan | @640 323ms;Android@320 600ms | **@640 60–100ms(V1–V3)/ 35–60ms(+V4)** | CUDA 的 1/6→1/3–1/2(常规 VK 水平) |
-| Android(Redmi) | cpu@320 2.6s / vk@320 600ms | cpu 350–500ms / **vk 150–250ms(30fps 线)** | 移动端 30fps 达标线 |
+| Android(Redmi) | cpu@320 2.6s / vk@320 600ms | cpu 350–500ms(2–3fps) / **vk 150–250ms(4–6.7fps)** | 移动近期线;30fps 仅 yolo@128(30–40ms)可达,unifp@320 远期 40–80ms(12–25fps) |
 | CUDA | 16.8ms@640 | 维持 | 已商用实时 |
 
 ## 1. znn 现状排查清单(实测锚点)
@@ -81,7 +81,7 @@ oneDNN blocked(NCdhw16c 类)布局端到端贯通消除反复重排;3×3 conv �
 ### C5 INT8(商用上市后置): 校准工具链 2–4 周,fp32 路线达标前不动。
 
 **CPU 预期合计**: @640 2.8s → C1 0.9–1.4s → C2 0.6–0.9s → C3 0.4–0.6s(torch 的 2–3×);
-@320 **100–150ms**;Android @320 350–500ms(10fps 可用档);@640 CPU 实时维持"不可达"原判。
+@320 **100–150ms(7–10fps)**;Android @320 350–500ms(2–3fps 可用档);@640 CPU 实时维持"不可达"原判。
 
 ## 4. Vulkan 路线(目标: 从 CUDA 的 1/19 → 1/6–1/4 → 1/3–1/2)
 
@@ -109,7 +109,7 @@ Android @320 600 → 150–250ms(yolov8n@128 74→30–40ms)。
 
 - 每项独立 A/B: 同二进制 `ZNN_FORCE_REF` 基线, zbench 记录 BENCH.md
 - ztestkit 全绿(321 用例);modelkit 三模型 × 三后端 err 基线;Android 真机(Redmi, r26d 构建链已固化)
-- 商用判据(修订): VK @640 ≤100ms / @320 ≤40ms(桌面);Android @320 ≤250ms(30fps);CPU 桌面 @320 ≤150ms、Android ≤500ms
+- 商用判据(12-08 勘误 fps 换算): 桌面 VK @640 ≤35ms(≈30fps)/@320 ≤20ms;Android unifp@320 近期 ≤250ms(≥4fps)、远期 40–80ms(12–25fps),yolo@128 ≤40ms(≥25fps);CPU 桌面 @320 ≤150ms、Android ≤500ms(2–3fps 可用档)
 
 ## 6. 实施顺序
 
