@@ -494,3 +494,32 @@ cudaSetDevice/cudaFree/pool 属性 → 捕获作废, 改静态缓存; (b) `memse
 
 err 同量级(布局不同数值路径, unifp 3.3e-5↔2.6e-5); cuda 7.3–8.0/vk 21.9–22.5ms
 无回归(GPU 不走 CpuLayout)。znn 未改, 无需重跑 ztestkit。
+
+## [P1] CPU 线程纪律调查(负结果, 2026-12-09)
+
+工具: probe_profile(折叠图逐节点计时, 与 InferSession 同口径)。现状 unifp@640
+按 op: conv2d 35.9(33.8%)/LN 家族 38.7(36.5%)/attention 18.4(17.4%)。
+线程扫描(同进程, OMP_NUM_THREADS, znn+dnnl 共享 vcomp140):
+
+| threads | 1 | 2 | **4** | 8 | 20(默认) |
+|---|---|---|---|---|---|
+| unifp@640 节点总耗 ms | 202.5 | 110.6 | **68.3** | 74.2 | 97.3 |
+| conv2d | 133.5 | 73.3 | 44.4 | 44.2 | 30.8 |
+| layernorm_silu | 28.9 | 15.2 | **10.0** | 15.4 | 32.7 |
+| attention | 8.4 | 5.5 | **3.6** | 3.8 | 18.6 |
+
+端到端 benchmark 复核: t4 中位 70.5 vs 默认 99.7ms(err 不变)。unet 相反
+(conv 占 90%): t4=11.1/t8=9.8/t20=9.9 —— **不存在全局最优线程数**。
+
+两个失败尝试(均实测后回退/不采纳): (a) 小 GEMM 前后 omp_set_num_threads
+钳制到 4(ICV 调用线程私有): attention 18.4→12.5 但 silu 3.1→7.6/sigmoid
+0.28→4.7(vcomp 队伍收缩后的唤醒风暴落在后续 eltwise 区), 总 106.4→115.7
+净负, 已回退(同二进制关 gemm 家族即恢复 3.6/~0.3, 因果确证); (b) ZNN_CPU_GRAIN
+调大只压 znn 小区线程: LN 反而 52.9 —— 20 线程 conv 区的 spin-wait 会踩掉
+任何随后的小区, 子集队伍救不了。OMP_WAIT_POLICY=passive t16=80.8 部分缓解
+(env 属部署侧)。
+
+结论: vcomp 上混合大小内核负载无进程内安全的线程纪律; 小区受害的根治
+靠内核侧(P2 LN 重写/P3 attention 批量化削小区数量)。部署指南:
+小算子密集图(unifp 类)推荐 Runtime::set_cpu_threads(4)(或 OMP_NUM_THREADS=4),
+conv 密集图(yolo/unet 类)保持默认; 现有公共 API 已覆盖, znn 代码零改动。
