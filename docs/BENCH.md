@@ -544,3 +544,25 @@ Eigen); 更大头是 NHWC 输入的 silu 走**独立 dnnl eltwise 尾声** —�
 A/B 为准)。err: unifp 1.2e-5×3 + 4.9e-5(out3 由 3.5e-5 微移, FP32 两遍
 统计与 FP64 单遍的正常差异, 同量级); yolo 3.1e-5/unet 1.4e-5 逐位不变。
 净代码 **-17 行**(20+/37-, 1 文件)。回归: ztestkit STRICT CPU 584 ALL GREEN。
+
+## [P3] attention CPU 头并行重构(区数 12→3, 2026-12-09)
+
+诊断链: attention 图内 t20 = 9.3ms/次, 但同结构孤立复刻仅 2.3ms(probe_att,
+A/B 数值一致 err 7.8e-8)——差值全是并行区干扰。原结构每 attention =
+8 个满线程 sgemm 区 + 4 个 softmax 区 = 12 个小区; dnnl.dll 的批量
+dnnl_matmul 经反汇编确认 v1 兼容 7 参签名(含 bias 槽)后仍对 3D 批量/
+转置步长 md 返回 unimplemented, 该路不通。
+修法: 头并行 —— S/O 各一个外层区(num_threads=cpu_workers(·,BH), 每头
+一线程, 嵌套 sgemm 因 vcomp nested=off 单线程执行), softmax 单区扫全部
+B·H·L 行且**与 S/O 同队伍大小**(免中途扩缩队); 单头(B·H≤1)保留满线程
+sgemm 旧形态。数学逐头不变, 仅调度重排。
+
+| 指标 | 旧(逐头串行) | 新(头并行) | 加速 |
+|---|---|---|---|
+| unifp@640 attention 段(probe, 2 次/前向) | 18.4–18.9ms | **7.6–8.9ms** | **~2.4×** |
+| 孤立复刻 [1,4,400,64](probe_att) | 2.28ms | 2.80ms | 干净环境微负(嵌套单线程 GEMM) |
+
+端到端 unifp@640 同热态带 112–130→**87–97ms**(Δ 与 attention -11ms 及
+干扰消减相符); yolo/unet 无 attention 不受影响。err: unifp
+1.2e-5/1.1e-5/1.2e-5/4.1e-5(同量级)。回归: ztestkit STRICT CPU 584
+ALL GREEN(含 attention 用例)。净代码 +6 行(1 文件)。

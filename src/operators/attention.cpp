@@ -89,8 +89,11 @@ static void attention_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
     }
 }
 
-// CPU 快速路径: 保留逐行 softmax 与 causal 语义, 两次 dense 乘法优先交
-// oneDNN sgemm(线程化优化内核, 大 L 下数倍于单核 Eigen), 库不可用时回落 Eigen。
+// CPU 快速路径: 头并行结构 —— S/O 乘法各用一个外层并行区(每头一线程,
+// 嵌套调用的 sgemm 因 vcomp nested=off 单线程执行), softmax 单区扫全部
+// B·H·L 行。相比逐头串行(每 attention 8 GEMM 区+4 softmax 区 = 12 个区),
+// 区域数降到 3, 高核数下免疫并行区启动/唤醒风暴(实测 t20 图内 9.3ms→
+// 孤立同款 2.3ms 的差值即干扰)。单头(B·H<2)保留满线程 sgemm 老路径。
 // reference 内核仍保留用于对拍和强制参考模式。
 static void attention_cpu(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                           const void* options) {
@@ -100,54 +103,62 @@ static void attention_cpu(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
     const Tensor& v = *in[2];
     Tensor& y = *out[0];
     const int64_t B = q.size(0), H = q.size(1), L = q.size(2), D = q.size(3);
+    const int64_t BH = B * H;
     const float scale = 1.f / std::sqrt(static_cast<float>(D));
-    std::vector<float> s(static_cast<size_t>(L * L));
-    std::vector<float> p(static_cast<size_t>(L * L));
+    std::vector<float> s(static_cast<size_t>(BH * L * L));
+    std::vector<float> p(static_cast<size_t>(BH * L * L));
     using Matrix = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-    for (int64_t b = 0; b < B; ++b) {
-        for (int64_t h = 0; h < H; ++h) {
-            const float* qp = q.data<float>() + ((b * H + h) * L) * D;
-            const float* kp = k.data<float>() + ((b * H + h) * L) * D;
-            const float* vp = v.data<float>() + ((b * H + h) * L) * D;
-            float* op = y.data<float>() + ((b * H + h) * L) * D;
-            // S = Q @ K^T(行主序 ld=D; trans_b=true 把 [L,D] 的 K 用作 [D,L])
-            if (!onednn::gemm(qp, int(D), kp, int(D), s.data(), int(L), int(L), int(L),
-                              int(D), true)) {
-                Eigen::Map<const Matrix> Q(qp, L, D);
-                Eigen::Map<const Matrix> K(kp, L, D);
-                Eigen::Map<Matrix> S(s.data(), L, L);
-                S.noalias() = Q * K.transpose();
-            }
-            if (oc->causal) {
-                for (int64_t i = 0; i < L; ++i)
-                    for (int64_t j = i + 1; j < L; ++j)
-                        s[i * L + j] = -3.4e38f;
-            }
-            // 缩放并入行 softmax(免单独一遍); 行间独立, 大 L 时并行
-            const int at = cpu_workers(L * L * 4, L);
-            #pragma omp parallel for num_threads(at) if(at > 1)
-            for (int64_t i = 0; i < L; ++i) {
-                float m = -3.4e38f;
-                for (int64_t j = 0; j < L; ++j) {
-                    s[i * L + j] *= scale;
-                    m = std::max(m, s[i * L + j]);
-                }
-                float z = 0.f;
-                for (int64_t j = 0; j < L; ++j) {
-                    p[i * L + j] = std::exp(s[i * L + j] - m);
-                    z += p[i * L + j];
-                }
-                const float inv = 1.f / z;
-                for (int64_t j = 0; j < L; ++j) p[i * L + j] *= inv;
-            }
-            // O = P @ V
-            if (!onednn::gemm(p.data(), int(L), vp, int(D), op, int(D), int(L), int(D),
-                              int(L), false)) {
-                Eigen::Map<const Matrix> P(p.data(), L, L);
-                Eigen::Map<const Matrix> V(vp, L, D);
-                Eigen::Map<Matrix> O(op, L, D);
-                O.noalias() = P * V;
-            }
+    const float* qp = q.data<float>();
+    const float* kp = k.data<float>();
+    const float* vp = v.data<float>();
+    float* op = y.data<float>();
+    const int heads = cpu_workers(BH * L * L * D, BH);   // 尊重用户线程上限
+    #pragma omp parallel for num_threads(heads) schedule(static) if(BH > 1)
+    for (int64_t bh = 0; bh < BH; ++bh) {
+        // S = Q @ K^T(行主序 ld=D; trans_b=true 把 [L,D] 的 K 用作 [D,L])
+        if (!onednn::gemm(qp + bh * L * D, int(D), kp + bh * L * D, int(D),
+                          s.data() + bh * L * L, int(L), int(L), int(L), int(D), true)) {
+            Eigen::Map<const Matrix> Q(qp + bh * L * D, L, D);
+            Eigen::Map<const Matrix> K(kp + bh * L * D, L, D);
+            Eigen::Map<Matrix> S(s.data() + bh * L * L, L, L);
+            S.noalias() = Q * K.transpose();
+        }
+        if (oc->causal) {
+            float* sb = s.data() + bh * L * L;
+            for (int64_t i = 0; i < L; ++i)
+                for (int64_t j = i + 1; j < L; ++j)
+                    sb[i * L + j] = -3.4e38f;
+        }
+    }
+    // 缩放并入行 softmax(免单独一遍); B·H·L 行单区并行。与 S/O 同队伍大小
+    // ——三区队伍一致, 避免 vcomp 中途扩缩队的唤醒开销
+    const int at = BH > 1 ? heads : cpu_workers(BH * L * L * 4, BH * L);
+    #pragma omp parallel for num_threads(at) if(at > 1)
+    for (int64_t i = 0; i < BH * L; ++i) {
+        float* sr = s.data() + i * L;
+        float* pr = p.data() + i * L;
+        float m = -3.4e38f;
+        for (int64_t j = 0; j < L; ++j) {
+            sr[j] *= scale;
+            m = std::max(m, sr[j]);
+        }
+        float z = 0.f;
+        for (int64_t j = 0; j < L; ++j) {
+            pr[j] = std::exp(sr[j] - m);
+            z += pr[j];
+        }
+        const float inv = 1.f / z;
+        for (int64_t j = 0; j < L; ++j) pr[j] *= inv;
+    }
+    // O = P @ V
+    #pragma omp parallel for num_threads(heads) schedule(static) if(BH > 1)
+    for (int64_t bh = 0; bh < BH; ++bh) {
+        if (!onednn::gemm(p.data() + bh * L * L, int(L), vp + bh * L * D, int(D),
+                          op + bh * L * D, int(D), int(L), int(D), int(L), false)) {
+            Eigen::Map<const Matrix> P(p.data() + bh * L * L, L, L);
+            Eigen::Map<const Matrix> V(vp + bh * L * D, L, D);
+            Eigen::Map<Matrix> O(op + bh * L * D, L, D);
+            O.noalias() = P * V;
         }
     }
 }
