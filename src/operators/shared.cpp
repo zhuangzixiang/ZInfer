@@ -3,6 +3,7 @@
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
 #include "cpu_parallel.hpp"
+#include "cpu_layout.hpp"
 #if defined(ZNN_VULKAN)
 #include "backends/vulkan/vulkan_backend.hpp"
 #endif
@@ -236,9 +237,14 @@ void unary_kernel_fast(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(fl
         unary_kernel(in, out, fn);                       // 回退朴素
         return;
     }
+    // 逐元素对布局不变: NHWC 打包输入直读直写并保持标志(与 onednn::eltwise
+    // 的 packed 路径同语义), 免得无 dnnl/家族关闭时打断卷积链来回转置。
+    const bool packed = CpuLayout::enabled() && CpuLayout::has(x);
+    float* xp = packed ? CpuLayout::read(x) : x.data<float>();
+    float* yp = packed ? CpuLayout::write(y) : y.data<float>();
     const int64_t n = y.numel();
-    Eigen::Map<Eigen::VectorXf> xm(x.data<float>(), n);
-    Eigen::Map<Eigen::VectorXf> ym(y.data<float>(), n);
+    Eigen::Map<Eigen::VectorXf> xm(xp, n);
+    Eigen::Map<Eigen::VectorXf> ym(yp, n);
     ym = xm.unaryExpr([fn](float v) { return fn(v); }); // Eigen SIMD
 }
 

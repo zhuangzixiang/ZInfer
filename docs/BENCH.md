@@ -566,3 +566,22 @@ sgemm 旧形态。数学逐头不变, 仅调度重排。
 干扰消减相符); yolo/unet 无 attention 不受影响。err: unifp
 1.2e-5/1.1e-5/1.2e-5/4.1e-5(同量级)。回归: ztestkit STRICT CPU 584
 ALL GREEN(含 attention 用例)。净代码 +6 行(1 文件)。
+
+## [P4] unary 回落路径 NHWC 直传(2026-12-09)
+
+勘误先行: 早间诊断"unary 打断 NHWC 链"不完整 —— relu/silu/sigmoid 等
+主路径走 onednn::eltwise, 其 packed 分支(md NHWC 步长 + CpuLayout::read/write)
+**本来就保持链**。早间"unet NHWC 净负 1.18×"为热态伪象: 当前二进制复测
+同进程 unet ON 12.0(min 9.3) vs OFF 14.9(min 13.9) —— NHWC 净**正** 1.24×。
+真正的缺口只剩回落路径: 无 dnnl.dll/家族关闭时 unary_kernel_fast 走
+data<float>() 会材料化转置并回 plain。修法: 与 eltwise 同语义, packed 输入
+经 CpuLayout::read/write 直传(逐元素布局不变式)。
+
+| 指标 | 值 |
+|---|---|
+| 回落强制(ZNN_NO_ONEDNN=eltwise) unet@128 | 中位 ~12.3ms ≈ 主路径(此前链断会更差), err **逐位一致** 1.396e-5 |
+| 默认路径三模型 | unet 9.0–11.6/yolo 4.4–5.6/unifp 94–104(热态带内, err 全部不变) |
+
+回归: ztestkit STRICT CPU 584 ALL GREEN。净代码 +5 行(1 文件)。
+unet 剩余差距定位: conv2d 占 90%(11.8ms/31), 布局工作已到头, 对齐 VK
+(6.3–7.1ms)需小图 conv 内核侧投入(另立项)。
