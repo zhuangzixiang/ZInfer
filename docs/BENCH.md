@@ -196,10 +196,11 @@ batch_norm(推理)。ZNN_NO_ONEDNN="family,..." 可按族禁用(A/B 排查)。
 
 ## 已知瓶颈(后续优化目标)
 
-1. FP16 已接入; **GPU 反向路径存量缺口(部分)**: pools/embedding/
-   permute/mean-sum 的梯度规则仍为宿主循环, GPU 训练触及即崩
-   (FP16 块已修 full/ones/mse/unary/matmul视图/优化器clear/conv2d 梯度
-   接线; 剩余待原生内核化——下块工作);
+1. ~~GPU 反向路径存量缺口~~ **已解决(2026-12-10 核实)**: avg/max_pool、embedding 已有
+   CUDA/Vulkan/Metal 原生梯度; mean/sum/permute 走 `grad_bcast_dispatch`/`sum_grad_into`
+   全后端原生; attention/BN/LN/upsample2x/cat/stack/slice/reshape 的梯度用 Tensor 算子组合。
+   证据: `ZNN_STRICT_NATIVE=1` 的 CUDA+VK 构建 ztestkit **1718 checks ALL GREEN**
+   (Mac CPU+Metal 1150 ALL GREEN)。
 2. h2d/d2h 仍用同步 cudaMemcpy(小张量无所谓, 流水线场景需
    异步拷贝 + pinned memory);
 3. conv2d im2col 有一次显式拷贝, 可用 stride-map 直接 GEMM 消除;
@@ -526,3 +527,33 @@ data<float>() 会材料化转置并回 plain。修法: 与 eltwise 同语义, pa
 回归: ztestkit STRICT CPU 584 ALL GREEN。净代码 +5 行(1 文件)。
 unet 剩余差距定位: conv2d 占 90%(11.8ms/31), 布局工作已到头, 对齐 VK
 (6.3–7.1ms)需小图 conv 内核侧投入(另立项)。
+
+## [D1] 推理期卷积权重预打包(2026-12-10)
+
+诊断: 图执行器走裸 `Tensor::conv2d`, 未使用 `PreparedConv2d`, 于是每个卷积在前向时都会
+重新 reorder 权重。plan stats 实测(每次前向): unet@128 31 次, yolo@128 63 次, unifp@640 86 次,
+`packed_bytes` 恒为 0(从未常驻)。
+
+修法: `conv_layout` 的计划缓存 key 增加权重身份(数据指针 + numel + 32 点采样指纹, 防地址复用
+读到陈旧打包权重); 仅当 `!Runtime::grad_enabled()`(推理)时调用已有的
+`ConvPlan::prepare_weights()` 常驻打包权重。预算 `ZNN_CONV_PREPACK_MB`(默认 128MB),
+`ZNN_NO_CONV_PREPACK=1` 关闭; 训练路径行为不变(权重会变, 仍每次重排)。
+
+| 模型 CPU(Windows 14600KF) | 修前 | 修后 | 加速 | 常驻增量 |
+|---|---:|---:|---:|---:|
+| unet_smp@128 | 8.30 ms | **6.07 ms** | **1.37×** | 58.5 MB |
+| yolov8n@128 | 4.31 ms | **3.07 ms** | **1.40×** | 12.6 MB |
+| unifp@640 | 96.6 ms | **83.3 ms** | 1.16× | ~20 MB |
+
+err 逐位不变(1.396e-5 / 3.123e-5 / 4.137e-5); 训练 4 步 loss 与修前逐位一致(resume_error=0)。
+Mac M4 CPU(oneDNN): yolo 8.07→7.55 / unet 10.0→9.13 / unifp 64.1→66.9(噪声带内)。
+
+## [VK-1] 管线磁盘缓存(2026-12-10)
+
+实现: `ZNN_VK_CACHE=<file>` 指定缓存(`=0` 关闭; 缺省 `<temp>/znn-vk-<vendor>-<device>.cache`),
+`vkCreatePipelineCache` 载入 + `atexit` 原子回写; 缓存不兼容(驱动升级/换卡)时丢弃重建;
+`[pg]` 调试打印收进 `ZNN_VK_DIAGNOSTICS`。
+
+实测(Win/4070): 整个 unifp@640 前向只创建 **13 条 pipeline**; 首帧 280–440 ms 主要花在
+首次 `VkBuffer`/内存分配(400+ 算子首跑), **管线缓存对首帧无可测量收益**(冷/热一致),
+稳态不变(矩阵 1.0×)。结论: 缓存作为基础设施保留; 首帧的下一步是缓冲子分配器(待定)。

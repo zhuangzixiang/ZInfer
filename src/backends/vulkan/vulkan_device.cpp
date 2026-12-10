@@ -18,6 +18,9 @@
 #include <stdexcept>
 #include <chrono>
 #include <fstream>
+#include <filesystem>
+#include <cstdlib>
+#include <string>
 #ifdef _WIN32
   #include <windows.h>
 #endif
@@ -86,6 +89,7 @@ namespace {
     F(vkCreateShaderModule) F(vkDestroyShaderModule)                       \
     F(vkCreatePipelineLayout) F(vkDestroyPipelineLayout)                   \
     F(vkCreateComputePipelines) F(vkDestroyPipeline)                       \
+    F(vkCreatePipelineCache) F(vkGetPipelineCacheData) F(vkDestroyPipelineCache) \
     F(vkCreateCommandPool) F(vkDestroyCommandPool)                         \
     F(vkAllocateCommandBuffers) F(vkFreeCommandBuffers)                    \
     F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkResetCommandBuffer)  \
@@ -119,10 +123,83 @@ struct VkState {
     // 缓冲池: 尺寸桶(2^n)空闲链表 —— 每调用 vkCreateBuffer+AllocateMemory
     // 是毫秒级开销, 复用免分配(与 CUDA 驱动池同动机; 归还而非销毁)
     std::unordered_map<uint64_t, std::vector<void*>> buf_pool;   // key=(类型<<48|桶)
+    // 管线磁盘缓存: 首帧编译(数百 ms)一次性成本缓存到 <temp>/znn-vk-<vendor>-<device>.cache
+    VkPipelineCache pcache = VK_NULL_HANDLE;
+    std::string pcache_path;
 };
 VkState* st() {
     static VkState s;
     return &s;
+}
+
+// ---- 管线磁盘缓存 ----
+// 首帧要为每个着色器/特化组合编译管线(实测数百 ms)。VkPipelineCache 允许把编译
+// 结果落盘, 下次进程直接复用。路径: ZNN_VK_CACHE=<file> 指定; ZNN_VK_CACHE=0 关闭;
+// 缺省放系统 temp 下按 vendor/device 命名, 跨进程稳定且不污染工作目录。
+static void save_pipeline_cache() {
+    VkState* v = st();
+    if (v->pcache == VK_NULL_HANDLE || v->pcache_path.empty() || !vkGetPipelineCacheData) return;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(v->dev, v->pcache, &n, nullptr) != VK_SUCCESS || n == 0) return;
+    std::vector<char> buf(n);
+    if (vkGetPipelineCacheData(v->dev, v->pcache, &n, buf.data()) != VK_SUCCESS || n == 0) return;
+    const std::string tmp = v->pcache_path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        f.write(buf.data(), std::streamsize(n));
+        if (!f) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, v->pcache_path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
+static void init_pipeline_cache() {
+    VkState* v = st();
+    const char* env = std::getenv("ZNN_VK_CACHE");
+    if (env && env[0] == '0' && env[1] == '\0') return;   // 显式关闭
+    std::string path;
+    if (env && *env) {
+        path = env;
+    } else {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(v->pdev, &props);
+        char name[128];
+        std::snprintf(name, sizeof(name), "znn-vk-%04x-%04x.cache",
+                      props.vendorID, props.deviceID);
+        std::error_code ec;
+        path = (std::filesystem::temp_directory_path(ec) / name).string();
+        if (ec) return;
+    }
+    std::vector<char> initial;
+    {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (f) {
+            const auto size = f.tellg();
+            if (size > 0 && size <= (64 << 20)) {
+                initial.resize(size_t(size));
+                f.seekg(0);
+                f.read(initial.data(), std::streamsize(initial.size()));
+                if (!f) initial.clear();
+            }
+        }
+    }
+    VkPipelineCacheCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    ci.initialDataSize = initial.size();
+    ci.pInitialData = initial.empty() ? nullptr : initial.data();
+    VkResult r = vkCreatePipelineCache(v->dev, &ci, nullptr, &v->pcache);
+    if (r != VK_SUCCESS) {   // 缓存数据不兼容(驱动升级/换卡): 丢弃重建
+        ci.initialDataSize = 0;
+        ci.pInitialData = nullptr;
+        if (vkCreatePipelineCache(v->dev, &ci, nullptr, &v->pcache) != VK_SUCCESS) {
+            v->pcache = VK_NULL_HANDLE;
+            return;
+        }
+    }
+    v->pcache_path = path;
+    std::atexit(save_pipeline_cache);
 }
 
 bool init_vulkan() {
@@ -213,6 +290,7 @@ bool init_vulkan() {
     VK_FOREACH_DEVICE_FN(VK_LOAD_DEV)
 #undef VK_LOAD_DEV
     vkGetDeviceQueue(v->dev, v->qfamily, 0, &v->queue);
+    init_pipeline_cache();
     // 内存类型选择: 优先 DEVICE_LOCAL+HOST_VISIBLE(BAR 显存, 680GB/s);
     // 兜底首个 HOST_VISIBLE。此前取首个可见类型(常为系统内存堆) ——
     // GPU 经 PCIe 读取(~25GB/s), 大矩阵 L2 失效后崩塌(存量缺口, 本块修复)
@@ -621,8 +699,9 @@ bool get_pipeline(PipeKey key, const size_t* push_sizes,   // [storage, push]
     sci.codeSize = key.bytes;
     sci.pCode = key.code;
     VkShaderModule mod;
+    static const bool vk_diag = std::getenv("ZNN_VK_DIAGNOSTICS") != nullptr;
     const VkResult rsm = vkCreateShaderModule(v->dev, &sci, nullptr, &mod);
-    std::fprintf(stderr, "[pg] shader st=%d\n", (int)rsm);
+    if (vk_diag) std::fprintf(stderr, "[pg] shader st=%d\n", (int)rsm);
     if (rsm != VK_SUCCESS) {
         vkDestroyPipelineLayout(v->dev, layout, nullptr);
         vkDestroyDescriptorSetLayout(v->dev, dsl, nullptr);
@@ -646,9 +725,9 @@ bool get_pipeline(PipeKey key, const size_t* push_sizes,   // [storage, push]
     cpi.stage.pSpecializationInfo = &spi;
     cpi.layout = layout;
     VkPipeline pipe;
-    VkResult r = vkCreateComputePipelines(v->dev, VK_NULL_HANDLE, 1, &cpi,
+    VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &cpi,
                                           nullptr, &pipe);
-    std::fprintf(stderr, "[pg] pipeline st=%d\n", (int)r);
+    if (vk_diag) std::fprintf(stderr, "[pg] pipeline st=%d\n", (int)r);
     vkDestroyShaderModule(v->dev, mod, nullptr);
     if (r != VK_SUCCESS) {
         vkDestroyPipelineLayout(v->dev, layout, nullptr);

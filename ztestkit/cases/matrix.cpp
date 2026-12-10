@@ -1340,7 +1340,8 @@ ZTK_CASE(cpu_threads_locked, false) {
     Runtime::set_cpu_threads(4);
     Runtime::set_cpu_threads(4);   // 同值幂等
     Runtime::set_cpu_threads(8);   // 已锁定, 被忽略
-    Tensor a = Tensor::matmul(Tensor::randn({8, 8}, 1), Tensor::randn({8, 8}, 2));
+    Tensor a = Tensor::matmul(Tensor::randn({8, 8}, 1, DType::F32, ztk_dev),
+                              Tensor::randn({8, 8}, 2, DType::F32, ztk_dev));
     check(a.numel() == 64, "compute after thread lock");
     check(a.device() == ztk_dev, "thread lock keeps device");
 }

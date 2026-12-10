@@ -10,6 +10,7 @@
 #include "cpu_memory.hpp"
 #include "cpu_layout.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -224,9 +225,42 @@ namespace {
 std::atomic<size_t> packed_bytes{0};
 std::atomic<size_t> ordinary_hits{0},ordinary_misses{0},prepared_hits{0},prepared_misses{0};
 std::atomic<size_t> weight_reorders{0},activation_reorders{0};
-constexpr size_t packed_budget=size_t(64)*1024*1024;
+
+// 推理期把卷积权重按"打包一次"保留(训练期权重会变, 仍每次重排)。
+// 预算只约束常驻的打包权重; ZNN_CONV_PREPACK_MB 可调(默认 128MB),
+// ZNN_NO_CONV_PREPACK=1 关闭。
+bool conv_prepack_enabled() {
+    static const bool off = std::getenv("ZNN_NO_CONV_PREPACK") != nullptr;
+    return !off;
+}
+size_t packed_budget() {
+    static const size_t budget = [] {
+        size_t mb = 128;
+        if (const char* env = std::getenv("ZNN_CONV_PREPACK_MB")) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v > 0 && v <= 1024) mb = size_t(v);
+        }
+        return mb * 1024 * 1024;
+    }();
+    return budget;
+}
+
+// 权重身份指纹: 指针可能被新模型复用, 采样 32 个位置参与 key, 避免复用陈旧打包权重。
+uint64_t weight_fingerprint(const Tensor& w) {
+    const float* p = w.data<float>();
+    const int64_t n = w.numel();
+    uint64_t h = 1469598103934665603ull;
+    const int samples = n < 32 ? int(n) : 32;
+    for (int i = 0; i < samples; ++i) {
+        const int64_t idx = samples <= 1 ? 0 : (int64_t)((int64_t)i * (n - 1) / (samples - 1));
+        uint32_t bits = 0;
+        std::memcpy(&bits, p + idx, sizeof(bits));
+        h = (h ^ bits) * 1099511628211ull;
+    }
+    return h;
+}
 // Plans cache only layouts, primitives and bounded temporary memory. Current
-// weights are always reordered, so data() writes and optimizer updates are safe.
+// weights are always reordered; inference-only prepacking keeps them resident.
 struct ConvPlan {
     Pd pd;
     Prim primitive,rx,rw,ry;
@@ -242,7 +276,8 @@ struct ConvPlan {
     void prepare_weights() {
         if(direct_w)return;
         size_t old=packed_bytes.load();
-        while(bytes<=packed_budget-old) {
+        const size_t budget=packed_budget();
+        while(bytes<=budget-old) {
             if(packed_bytes.compare_exchange_weak(old,old+bytes)) {
                 credit=bytes;retain_weights=true;return;
             }
@@ -328,6 +363,13 @@ bool conv_layout(const Tensor& x,const Tensor& w,Tensor& y,const Conv2dOptions& 
     for(int i=0;i<4;++i){key.push_back(x.size(i));key.push_back(w.size(i));key.push_back(y.size(i));}
     for(int i=0;i<2;++i){key.push_back(o.stride[i]);key.push_back(o.pad[i]);key.push_back(o.dilation[i]);}key.push_back(o.groups);
     key.push_back(CpuLayout::has(x));key.push_back(CpuLayout::enabled());
+    // 推理期额外用权重身份区分计划: 打包权重内容与权重张量同寿命, 训练期不启用。
+    const bool prepack = conv_prepack_enabled() && !Runtime::grad_enabled();
+    if(prepack) {
+        key.push_back((int64_t)(intptr_t)w.data<float>());
+        key.push_back(w.numel());
+        key.push_back((int64_t)weight_fingerprint(w));
+    }
     if(!dn::family_off("conv_cache"))for(auto it=cache.lru.begin();it!=cache.lru.end();++it)if(it->key==key){
         ++ordinary_hits;cache.lru.splice(cache.lru.begin(),cache.lru,it);return cache.lru.front().plan->run(x,w,y);
     }
@@ -336,6 +378,7 @@ bool conv_layout(const Tensor& x,const Tensor& w,Tensor& y,const Conv2dOptions& 
     // No resident tensor buffers in ordinary plans. Bound metadata by count;
     // oneDNN's own primitive/JIT cache has its separate library capacity.
     if(dn::family_off("conv_cache"))return plan->run(x,w,y);
+    if(prepack)plan->prepare_weights();   // 推理: 打包一次, 后续前向复用
     if(cache.lru.size()>=256)cache.lru.pop_back();
     cache.lru.push_front({std::move(key),std::move(plan)});
     return cache.lru.front().plan->run(x,w,y);
