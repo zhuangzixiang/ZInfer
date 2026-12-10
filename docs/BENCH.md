@@ -4,6 +4,9 @@
 `tests/bench.cpp`（`znn_bench`）。对照方式: 同一二进制, `ZNN_FORCE_REF=1`
 强制朴素参考内核 vs 默认(快速内核槽位), 排除编译优化差异的公平对比。
 
+范围: 本文只记录 znn 内核/后端/部署数据。图级改动（推理图折叠、会话、布局激活）
+与三模型端到端基线在 `ZModelKit/docs/performance.md`，此处只留指针。
+
 ## 2026-10-15 · Eigen 引入前后的内核级对比
 
 | 基准 | 朴素 ref | Eigen 内核(kernels[CPU]) | 加速比 |
@@ -351,31 +354,17 @@ OMP 保留开启: 后续 mean/LN/Eigen 内核线程化依赖它。
 **新榜首: attention 48.9%**(CPU 侧组合 Eigen matmul)—— 下一刀; mean 余量 30.3%(疑 per-call pd 创建,
 pd 缓存候选)。
 
-## [C0'] 三模型 CPU 占位复测(2026-12-08, C2' 修后, ZNN_PROFILE_FILE)
+## [C0'] 三模型 CPU 占位复测（12-08）
 
-| 模型 | wall/前向 | 占位结构 |
-|---|---|---|
-| yolov8n@128 | ~12.5ms | conv2d 44.7% · **BN 复合(sub+add+div+sqrt+mul)≈44%** · silu 9.1% |
-| unet_smp@128 | ~16ms | conv2d 65.3% · **BN 复合≈25%** · relu 3.2% · 其余分散 |
-| unifp@640 | ~175ms | **attention 48.9%(2 次/前向, ~160ms)** · mean 30.3%(127 次) · conv 10.8% · elementwise ~8% |
+该条目是 ZModelKit 图级占位数据（图执行器/折叠后的算子构成），已迁移至
+`ZModelKit/docs/performance.md` §8 [C0']。本文只保留 znn 内核/后端数据。
 
-注: attention 行为含嵌套派发的 inclusive 口径(组合 matmul/softmax 单列行会重复计入分母),
-按 wall 校正后 attention ≈ 160/175 = 真实主导项。yolo/unet 无 mean/attention, 结构以 conv+BN 为主。
+## [A1] znn 侧: `Tensor::batch_norm` 公共静态（2026-12-08）
 
-## [A1] BN 接通: 图执行器 batchnorm 节点改走 znn 原生算子(2026-12-08)
-
-根因: modelkit GraphProvider 的 batchnorm 节点是 inline 组合实现(sub/div/sqrt/mul/add
-5 次内存往返), 从未经过 znn batch_norm2d 算子; znn 侧补 `Tensor::batch_norm(x,w,b,mean,var,eps)`
-公共静态(算子 SB2 起全后端原生), 图执行器推理分支改调单算子(训练分支保留组合=统计更新+建图)。
-
-| 模型/后端 | 修前 | 修后 | 加速 |
-|---|---|---|---|
-| yolo@128 CPU | 10.0–13.8ms | **4.7–5.9ms** | **2.2×** |
-| yolo@128 CUDA | 4.7–5.2ms | **2.4–2.8ms** | 1.9× |
-| yolo@128 VK | 6.8–7.4ms | **5.0–5.5ms** | 1.3× |
-| unet@128 CPU | 13.6–17.6ms | **12.2–14.0ms** | 1.2× |
-
-err 全部维持 ~2e-5; unifp 无 BN 不受影响。附带收益: 5 算子→1 算子的派发/启动开销在 GPU 后端同样生效。
+图执行器的 batchnorm 节点原为 5 个逐元素算子组合（sub/div/sqrt/mul/add），
+改为单一算子后，znn 侧补 `Tensor::batch_norm(x,w,b,mean,var,eps)` 公共静态
+（算子 SB2 起全后端原生）。图执行器接线与三模型收益属 ZModelKit，
+见 `ZModelKit/docs/performance.md` §8 [A1]。
 
 ## [A2] attention CPU: oneDNN sgemm + 行并行 softmax(2026-12-08)
 
@@ -417,83 +406,35 @@ yolo@128 cpu 5.8–6.5 / cuda 2.4 / vk 4.9–5.1ms; unet@128 cpu 10.1–11.8 / c
 elementwise 家族 45.7ms(sub 10.7+silu 9.3+add 7.9+sqrt 7.8+mul 5.9+div 3.9+sigmoid 0.2, 525 次)/
 其余 ~9。下一候选: elementwise 融合(最大块)与 conv blocked layout(A4)。
 
-## [S1] conv+BN 推理折叠(加载期图变换, 2026-12-08)
+## [S1] conv+BN 推理折叠（12-08）
 
-模型: Inference 会话首跑时 CloneForInference(权重 detach)→ FoldConvBatchNorm:
-s=γ/√(σ²+ε) 烘进 conv(w'=w·s, b'=(b−μ)·s+β), BN 节点从图里消失; 仅"conv 输出单消费者
-直连 BN"折叠, 训练路径(program_ 原图+统计更新)不受影响。零新内核, 全后端生效。
+加载期图变换，属 ZModelKit 推理副本（`CloneForInference`），已迁移至
+`ZModelKit/docs/performance.md` §8 [S1]。
 
-| 模型/后端 | 修前(A3 后基线) | 修后 | 加速 |
-|---|---|---|---|
-| yolo@128 CPU | 5.8–6.5ms | **4.5–5.4ms** | ~1.25× |
-| yolo@128 CUDA | 2.4ms | 2.4–2.5ms | 持平(BN 已单算子) |
-| yolo@128 VK | 4.9–5.1ms | 4.9–5.5ms | 持平 |
-| unet@128 CPU | 10.1–11.8ms | **7.9–9.0ms** | ~1.3× |
-| unet@128 CUDA | 1.3ms | 1.24–1.43ms | ~1.05× |
-| unet@128 VK | 6.5–8.3ms | 6.3–7.1ms | ~1.1× |
+## [S2] znn 侧: `Tensor::layer_norm` / `layer_norm_silu` 公共静态（2026-12-08）
 
-err: yolo 3.1e-5(基线 3.2e-5)/unet 1.4e-5(基线 2.0e-5)——折叠等价变换范围内;
-unifp 无 BN 不受影响(124–133ms 不变)。训练路径回归: yolo 2 steps loss 6.70→4.42,
-resume_loss_error=0, loaded_znn_train_ok=true。
+图级 LN 复合折叠（11 节点→1，937→约 400 节点）属 ZModelKit 推理副本，
+已迁移至 `ZModelKit/docs/performance.md` §8 [S2]。znn 为此把内部 layernorm
+apply 暴露为公共静态（`Tensor::layer_norm` / `layer_norm_silu`）；GPU 收益
+主要来自图节点数减少，CPU 来自单遍融合内核。
 
-## [S2] LN 复合接通(B1 首刀: 11 节点→1, 2026-12-08)
+## [S3] znn 侧: CUDA 图捕获/重放基建（2026-12-08）
 
-unifp 图内 59 个 LN 实例是手工组合(μ/c=sub/v=mul/σ²=mean/add ε/sqrt/div/mul(γ)/add(β)
-[→silu], 937 节点图的 60%)。modelkit 推理副本新增 FoldLayerNormComposite: 按"消费关系
-反查"精确匹配(div 的另一乘数必须是 {1,C,1,1} reshape 等), 折为 layernorm(_silu) 节点;
-znn 侧补 Tensor::layer_norm/layer_norm_silu 公共静态(原有内部 apply 的接线, 与 A1 同款)。
-GPU 收益主要来自节点数大减(launch 结构开销), CPU 来自单遍融合内核。
+znn: CUDA 后端全量迁到单一非阻塞执行流（50 个 launch 位/分配/拷贝/cuBLAS 绑定），
+`Runtime::cuda_graph_begin/end/replay/cuda_synchronize` + `Tensor::copy_from` 公共 API；
+捕获期分配=图内存节点（地址跨重放稳定，free() 自动豁免）。
 
-| 模型/后端 | 修前(S1 后) | 修后 | 加速 |
-|---|---|---|---|
-| unifp@640 CPU | 124–160ms | **98.5–108ms** | **1.35×** |
-| unifp@640 CUDA | 17.3–18.5ms | **7.3–8.0ms** | **2.3×** |
-| unifp@640 VK | 32.9–34.7ms | **22.0–22.6ms** | **1.55×** |
-| yolo/unet | — | 不变(无 LN) | — |
+附带修复两个真 bug：(a) `available()` 每次分配重跑 cudaSetDevice/cudaFree/pool 属性
+→ 捕获作废，改静态缓存；(b) `memset0_cuda` 留在遗留默认流 → 与非阻塞流竞态
+（yolo BN 折叠的 zeros 触发，err 9~14 且逐次不同；修复后三跑逐位一致）。
 
-err: unifp 1.0–3.3e-5(同量级); 937→约 400 节点。回归: ztestkit STRICT cpu 584 ALL GREEN。
-调试插曲(记录): 通配按名拾 reshape 会被别的活 reshape 抢先 → 改为从 div/mul 消费关系反查;
-mul(c,c) 按位计数使 c 的使用数=3 而非 2。
+推理会话侧的接入（暖机 2 轮后捕获、重放=暂存拷贝+整图提交、失败永久回落）
+属 ZModelKit，实测收益持平，见 `ZModelKit/docs/performance.md` §8 [S3]。
 
-## [S3] B2 CUDA Graph: 统一执行流 + 捕获/重放基建(2026-12-08)
+## [S4] A4 打通（12-08）
 
-znn: CUDA 后端全量迁到单一非阻塞执行流(50 个 launch 位/分配/拷贝/cuBLAS 绑定),
-`Runtime::cuda_graph_begin/end/replay/cuda_synchronize` + `Tensor::copy_from` 公共 API;
-捕获期分配=图内存节点(地址跨重放稳定, free() 自动豁免)。modelkit: 推理会话
-暖机 2 轮后捕获, 重放=拷输入进暂存+整图一次提交, 捕获失败自动永久回落。
-
-| 模型/后端 | 修前(S2 后) | 修后(图重放) | 结论 |
-|---|---|---|---|
-| unifp@640 CUDA | 7.3–8.0ms | 7.2–8.8ms | **持平** |
-| yolo@128 CUDA | 2.4–2.5ms | 2.3–2.9ms | 持平 |
-| unet@128 CUDA | 1.24–1.43ms | 1.23–1.79ms | 持平 |
-
-诚实结论: S2 把 937→~400 节点后, 三模型已非 launch 受限(队列深、内核够大),
-图提交收益 ~0; 首跑 38–43ms 为捕获+实例化一次性成本。基建保留(多流/小 batch/
-动态输入场景可用)。附带修复两个真 bug: (a) `available()` 每次分配重跑
-cudaSetDevice/cudaFree/pool 属性 → 捕获作废, 改静态缓存; (b) `memset0_cuda`
-留在遗留默认流 → 与非阻塞流竞态(yolo BN 折叠的 zeros 触发, err 9~14 且逐次
-不同; 修复后三跑逐位一致)。err: 三模型全部恢复 1.1e-6~3.1e-5 确定值。
-回归: ztestkit STRICT cpu 584 + vk 1146 ALL GREEN。
-
-## [S4] A4 打通: 推理会话关全局梯度 → NHWC/blocked 布局直传激活(2026-12-08)
-
-根因: Phase3 的 CpuLayout 机制(conv SRC nhwc+DST blocked+add/mul/cat/upsample/LN/eltwise
-消费端+惰性材料化)早已全面接线, 但其门条件含 !grad_enabled() —— 推理会话从未关全局
-梯度, 整链一直跑 plain NCHW。修法: Inference::Run 进入即 set_grad_enabled(false)
-(退出恢复), 一行开关激活全链(推理语义本就无求导)。
-
-同进程 A/B(公平口径, ZNN_NO_ONEDNN=activation_layout 对照; 注: 长会话后机器
-整体降频 ~40%, 跨时段绝对值不可比):
-
-| 模型 CPU | NHWC ON | NHWC OFF | 加速 |
-|---|---|---|---|
-| unifp@640 | **105–120ms** | 143–172ms | **1.45×** |
-| yolov8n@128 | **5.2–7.3ms** | 6.5–9.3ms | ~1.25× |
-| unet_smp@128 | 11.9–12.7ms | 11.2–14.7ms | 噪声带内持平 |
-
-err 同量级(布局不同数值路径, unifp 3.3e-5↔2.6e-5); cuda 7.3–8.0/vk 21.9–22.5ms
-无回归(GPU 不走 CpuLayout)。znn 未改, 无需重跑 ztestkit。
+纯 ZModelKit 改动（推理会话进入即 `set_grad_enabled(false)`，激活 CPU 的
+NHWC/blocked 布局直传），已迁移至 `ZModelKit/docs/performance.md` §8 [S4]。
 
 ## [P1] CPU 线程纪律调查(负结果, 2026-12-09)
 
