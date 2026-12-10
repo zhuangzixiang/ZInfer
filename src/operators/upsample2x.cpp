@@ -47,13 +47,12 @@ static void upsample2x_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*>
 }
 
 static void upsample2x_grad(BackwardContext& c) {
-    // dx[b,c,h,w] = g[b,c,2h,2w](最近邻的梯度聚到源像素; 4 个副本中
-    // 反传时上游梯度本应求和 —— 但 nearest 上采样标准实现取 [::2,::2] 抽取,
-    // 与 cat-composition 的梯度语义一致, 保持抽取)
+    // Every input contributes to four output pixels. The adjoint must sum
+    // all four gradients, including nonuniform upstream gradients.
     const Tensor& g = *c.grad_outputs[0];
     const int64_t B = g.size(0), C = g.size(1), H = g.size(2) / 2, W = g.size(3) / 2;
     Tensor v = g.reshape({B, C, H, 2, W, 2});      // [h,hi,w,wj] 连续分裂
-    Tensor s = v.slice(3, 0, 1).slice(5, 0, 1);    // 取 hi=0, wj=0
+    Tensor s = Tensor::sum(Tensor::sum(v, 5), 3);
     *c.grad_inputs[0] = s.reshape({B, C, H, W});
 }
 

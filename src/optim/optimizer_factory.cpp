@@ -6,6 +6,12 @@
 #include <cmath>
 
 namespace znn {
+void Optimizer::set_learning_rate(double lr) {
+    if(!std::isfinite(lr)||lr<0)throw std::invalid_argument("Learning rate must be finite and nonnegative");
+    update_learning_rate(lr);
+}
+double Optimizer::learning_rate() const {throw std::runtime_error("Optimizer does not expose learning rate");}
+void Optimizer::update_learning_rate(double) {throw std::runtime_error("Optimizer does not support learning rate changes");}
 void Optimizer::export_state(std::vector<Tensor>&,int64_t&,OptimParam&,int&) const {throw std::runtime_error("Optimizer does not support checkpoints");}
 void Optimizer::import_state(const std::vector<Tensor>&,int64_t,const OptimParam&,int) {throw std::runtime_error("Optimizer does not support checkpoints");}
 void Optimizer::save_state(const std::string& path) const {

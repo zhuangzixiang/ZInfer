@@ -1,5 +1,4 @@
 #pragma once
-#pragma once
 // Included inside metal_backend::device; shares the existing command queue/pool.
 namespace {
 struct GraphJob {MBuf x,w,y;GraphConvShape s;};
@@ -21,7 +20,7 @@ void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={}
     if(it!=cache.end())cache.splice(cache.begin(),cache,it);
     else {
         Plan p{};p.key=key;p.graph=[MPSGraph new];p.graph.options=MPSGraphOptionsNone;
-        auto placeholder=[&](NSArray<NSNumber*>* shape,uint64_t offset,MPSGraphTensor*& feed) {
+        auto placeholder=[&](NSArray<NSNumber*>* shape,uint64_t offset,MPSGraphTensor* __strong& feed) {
             uint64_t count=1;for(NSNumber* d in shape)count*=d.unsignedLongLongValue;
             feed=[p.graph placeholderWithShape:@[@(count+offset/4)] dataType:MPSDataTypeFloat32 name:nil];
             auto t=feed;

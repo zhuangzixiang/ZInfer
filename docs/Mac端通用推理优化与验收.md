@@ -425,3 +425,9 @@ python3 tools/compare_macos_native.py "$PWD/build/metal-regression-20261027-1458
 ```
 
 回传新的mac-chain/mac-native完整目录。新增MPSGraph代码尚未在当前Windows机器上编译，若Mac构建失败，直接回传build.log；不可用CPU回退或放宽数值阈值代替验收。
+
+### MPSGraph ARC 编译修复
+
+Mac 首次编译发现 placeholder lambda 的 `MPSGraphTensor*&` 参数被 ARC 推导为 `__autoreleasing`，不能绑定缓存对象的 `__strong` 字段。现显式声明为 `MPSGraphTensor* __strong&`，统一修复输入、权重、gamma、beta四个调用；同时移除重复的pragma once。
+
+Windows上的Clang以Darwin Objective-C++ ARC目标进行独立最小语法检查：旧声明退出1并重现相同所有权错误，新声明退出0。记录在 `build/mac_hotspots/arc_reference_before.log` 与 `arc_reference_after.log`。这是所有权语法验证，不是完整Apple SDK/Metal构建验收。更新覆盖包后重复原Mac命令，无需重建oneDNN。

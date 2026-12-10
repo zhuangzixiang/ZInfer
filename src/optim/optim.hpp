@@ -11,6 +11,8 @@ namespace znn {
 class SgdImpl final : public Optimizer {
 public:
     SgdImpl(std::vector<Tensor> params, const OptimParam& param);
+    double learning_rate() const override { return param_.lr; }
+    void update_learning_rate(double lr) override { param_.lr=lr; }
     void step() override;
     void clear() override;
     void export_state(std::vector<Tensor>&,int64_t&,OptimParam&,int&) const override;
@@ -23,6 +25,8 @@ private:
 class AdamImpl : public Optimizer {
 public:
     AdamImpl(std::vector<Tensor> params, const OptimParam& param);
+    double learning_rate() const override { return param_.lr; }
+    void update_learning_rate(double lr) override { param_.lr=lr; }
     void step() override;
     void clear() override;
     void export_state(std::vector<Tensor>&,int64_t&,OptimParam&,int&) const override;

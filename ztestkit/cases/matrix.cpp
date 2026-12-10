@@ -11,6 +11,9 @@
 #include <memory>
 #include <thread>
 #include <atomic>
+#include <fstream>
+#include <iterator>
+#include <limits>
 
 using namespace znn;
 using ztestkit::back;
@@ -512,6 +515,23 @@ ZTK_CASE(optimizer_resume, true) {
         a->save_state(path);b->load_state(path);std::filesystem::remove(path);
         for(int i=0;i<4;++i){step(p,*a);step(q,*b);}
         check(max_diff(back(p),back(q))<1e-6f,"optimizer state reproduces uninterrupted updates");
+        a->save_state(path);
+        auto bytes=[&](){std::ifstream f(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});};
+        const auto before=bytes();
+        a->set_learning_rate(.003);
+        a->save_state(path);auto after=bytes();
+        // Magic(4), kind(4), step(8), LR(8); all other serialized state must stay identical.
+        bool preserved=before.size()==after.size();
+        for(size_t i=0;i<before.size()&&preserved;++i)if(i<16||i>=24)preserved=before[i]==after[i];
+        check(preserved && a->learning_rate()==.003,"LR change preserves moments, step and other hyperparameters");
+        b->load_state(path);std::filesystem::remove(path);
+        check(b->learning_rate()==.003,"checkpoint restores effective LR");
+        step(p,*a);step(q,*b);
+        check(max_diff(back(p),back(q))<1e-6f,"LR override and resumed update agree");
+        for(double bad:{-1.,std::numeric_limits<double>::infinity(),std::numeric_limits<double>::quiet_NaN()}) {
+            bool rejected=false;try{a->set_learning_rate(bad);}catch(const std::invalid_argument&){rejected=true;}
+            check(rejected && a->learning_rate()==.003,"invalid LR leaves optimizer unchanged");
+        }
     }
 }
 
@@ -1302,13 +1322,15 @@ ZTK_CASE(upsample2x, true) {
         e2 = std::max(e2, double(std::fabs(yh.data<float>()[i]
                                            - combo2.data<float>()[i])));
     check(e2 == 0.0, "equivalence cat-composition");
-    // 梯度: dx == g[::2,::2]
-    Tensor xg = Tensor::ones({2, 3, 4, 6});
+    // Each input appears four times: the adjoint sums all four contributions.
+    Tensor xg = Tensor::ones({2, 3, 4, 6}, DType::F32, ztk_dev);
     xg.requires_grad(true);
     Tensor loss = Tensor::upsample2x_nearest(xg);
     while (loss.dim_count()) loss = Tensor::sum(loss, 0);
     loss.backward();
-    Tensor g = xg.grad();
+    Tensor g = back(xg.grad());
     bool ge = g.numel() == xg.numel();
     check(ge, "grad shape");
+    for (int64_t i=0;i<g.numel();++i)
+        check(std::abs(g.data<float>()[i]-4.f)<1e-6f, "upsample gradient sum equals four");
 }
