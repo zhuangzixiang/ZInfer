@@ -44,4 +44,8 @@ znn::Tensor on(znn::Device d, const znn::Tensor& t);
 // 简写: 拷回 CPU
 inline znn::Tensor back(const znn::Tensor& t) { return t.to_device(znn::Device::CPU); }
 
+// 用例私有临时目录: 读 ZNN_TEST_TMPDIR, 缺省系统 temp; 末尾带分隔符。
+// 受限沙箱里系统 temp 可能不可写, 该开关让测试可在任意可写目录运行。
+std::string tmp_dir();
+
 } // namespace ztestkit

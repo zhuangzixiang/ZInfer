@@ -1,5 +1,8 @@
 // ztestkit.cpp — 运行器: 收集用例 → 枚举可用设备 → 逐组合执行 → 报告
 #include "ztestkit.hpp"
+#include <cstdlib>
+#include <filesystem>
+#include <system_error>
 
 #ifdef _WIN32
 // ---- 崩溃自打印栈(dbghelp; 崩溃时直接给出符号化调用栈) ----
@@ -86,6 +89,25 @@ znn::Tensor on(znn::Device d, const znn::Tensor& t) {
     return t.to_device(d);
 }
 
+std::string tmp_dir() {
+    static std::string dir = [] {
+        const char* env = std::getenv("ZNN_TEST_TMPDIR");
+        std::string base = env && *env ? std::string(env)
+                                       : std::filesystem::temp_directory_path().string();
+        if (!base.empty() && base.back() != '/' && base.back() != '\\') {
+#ifdef _WIN32
+            base += '\\';
+#else
+            base += '/';
+#endif
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(base, ec);
+        return base;
+    }();
+    return dir;
+}
+
 } // namespace ztestkit
 
 int main() {
@@ -100,7 +122,18 @@ int main() {
             }
             std::printf("[ztk] %-28s dev=%-2d ... ", c.name, (int)d);
             const int before = ztestkit::g_fails;
-            c.fn(d);
+            try {
+                c.fn(d);
+            } catch (const std::exception& e) {
+                // 单个用例抛异常不应终止整轮: 记为 FAIL, 继续后续用例
+                ++ztestkit::g_fails;
+                std::printf("FAIL: exception: %s\n", e.what());
+                continue;
+            } catch (...) {
+                ++ztestkit::g_fails;
+                std::printf("FAIL: exception: unknown\n");
+                continue;
+            }
             std::printf("%s\n", ztestkit::g_fails == before ? "ok" : "FAIL");
         }
     }

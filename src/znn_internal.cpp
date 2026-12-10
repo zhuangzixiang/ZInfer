@@ -12,6 +12,7 @@
 #include "operators/shared.hpp"
 #include "cpu_parallel.hpp"   // omp(C1.2 线程统一, _OPENMP 门控)
 #include <Eigen/Core>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 
@@ -918,6 +919,28 @@ bool Runtime::cpu_onednn_available() { return dynlib::onednn::available_onednn()
 
 void Runtime::set_cpu_threads(int n) {
     if (n < 1) return;
+    // 一次性语义: 首次调用生效, 之后拒绝修改。
+    // 依据(2026-12-10 实测): 启动期(任何并行区之前)设置 4 线程可加速
+    // (yolo@128 3.58→3.30ms, unifp@640 96.1→83.4ms, 与 OMP_NUM_THREADS=4 同级);
+    // 但运行中途改变线程数会触发 vcomp 队伍收缩后的唤醒风暴
+    // (yolo 3.58→62.2ms, unifp 96.1→145.5ms)。锁定首次值可让调用方安全配置。
+    static std::atomic<int> locked{0};
+    static std::atomic_bool warned{false};
+    int current = locked.load(std::memory_order_acquire);
+    if (current == n) return;                       // 同值幂等
+    if (current != 0) {                             // 已锁定: 忽略并一次性告警
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "[znn] set_cpu_threads(%d) ignored: already locked to %d\n",
+                         n, current);
+        }
+        return;
+    }
+    if (!locked.compare_exchange_strong(current, n)) {
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "[znn] set_cpu_threads(%d) ignored: already locked\n", n);
+        }
+        return;
+    }
 #ifdef _OPENMP
     // znn OMP 区与 dnnl.dll 共享 vcomp140 运行时, 一处设置两端生效
     omp_set_num_threads(n);

@@ -511,7 +511,7 @@ ZTK_CASE(optimizer_resume, true) {
         for(int i=0;i<3;++i)step(p,*a);
         auto host=p.to_device(Device::CPU);auto q=Tensor::from_host(host.data<float>(),host.shape(),DType::F32,ztk_dev);q.requires_grad(true);
         OptPtr b(Optimizer::create(type,std::vector<Tensor>{q},config),Optimizer::destroy);
-        const auto path=(std::filesystem::temp_directory_path()/("znn_optimizer_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".bin")).string();
+        const auto path=ztestkit::tmp_dir()+"znn_optimizer_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".bin";
         a->save_state(path);b->load_state(path);std::filesystem::remove(path);
         for(int i=0;i<4;++i){step(p,*a);step(q,*b);}
         check(max_diff(back(p),back(q))<1e-6f,"optimizer state reproduces uninterrupted updates");
@@ -1333,4 +1333,14 @@ ZTK_CASE(upsample2x, true) {
     check(ge, "grad shape");
     for (int64_t i=0;i<g.numel();++i)
         check(std::abs(g.data<float>()[i]-4.f)<1e-6f, "upsample gradient sum equals four");
+}
+
+// 线程数一次性语义: 首次调用生效, 之后拒绝修改(同值幂等, 不崩)。
+ZTK_CASE(cpu_threads_locked, false) {
+    Runtime::set_cpu_threads(4);
+    Runtime::set_cpu_threads(4);   // 同值幂等
+    Runtime::set_cpu_threads(8);   // 已锁定, 被忽略
+    Tensor a = Tensor::matmul(Tensor::randn({8, 8}, 1), Tensor::randn({8, 8}, 2));
+    check(a.numel() == 64, "compute after thread lock");
+    check(a.device() == ztk_dev, "thread lock keeps device");
 }
