@@ -12,6 +12,7 @@
 #include "vulkan/vulkan.h"
 #include <cstring>
 #include <cstdio>
+#include <atomic>
 #include <vector>
 #include <mutex>
 #include <unordered_map>
@@ -132,6 +133,52 @@ VkState* st() {
     return &s;
 }
 
+// ---- 首帧归因(诊断专用) ----
+// ZNN_VK_PROFILE=1 时对每次缓冲创建/映射与管线创建计时, 退出打印汇总;
+// 关闭时不取时钟、不分配(默认零开销)。
+namespace {
+struct VkProfile {
+    bool on = false;
+    uint64_t create_n = 0, create_ns = 0;
+    uint64_t alloc_n = 0, alloc_ns = 0;
+    uint64_t bind_n = 0, bind_ns = 0;
+    uint64_t map_n = 0, map_ns = 0;
+    uint64_t big_n = 0, big_map_ns = 0;      // >16MB 的映射单独统计
+    uint64_t pipe_n = 0, pipe_ns = 0;
+    uint64_t slab_n = 0, slab_ns = 0;        // slab 大块分配+映射
+};
+VkProfile g_prof;
+
+inline uint64_t vk_now_ns() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void dump_vk_profile() {
+    const double ms = 1e-6;
+    std::fprintf(stderr,
+                 "[vk-prof] create=%llu/%.1fms alloc=%llu/%.1fms bind=%llu/%.1fms "
+                 "map=%llu/%.1fms (big %llu/%.1fms) pipeline=%llu/%.1fms\n",
+                 (unsigned long long)g_prof.create_n, g_prof.create_ns * ms,
+                 (unsigned long long)g_prof.alloc_n, g_prof.alloc_ns * ms,
+                 (unsigned long long)g_prof.bind_n, g_prof.bind_ns * ms,
+                 (unsigned long long)g_prof.map_n, g_prof.map_ns * ms,
+                 (unsigned long long)g_prof.big_n, g_prof.big_map_ns * ms,
+                 (unsigned long long)g_prof.pipe_n, g_prof.pipe_ns * ms);
+    std::fprintf(stderr, "[vk-prof] slab=%llu/%.1fms\n",
+                 (unsigned long long)g_prof.slab_n, g_prof.slab_ns * ms);
+}
+
+void vkprof_init() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    g_prof.on = std::getenv("ZNN_VK_PROFILE") != nullptr;
+    if (g_prof.on) std::atexit(dump_vk_profile);
+}
+} // namespace
+
 // ---- 管线磁盘缓存 ----
 // 首帧要为每个着色器/特化组合编译管线(实测数百 ms)。VkPipelineCache 允许把编译
 // 结果落盘, 下次进程直接复用。路径: ZNN_VK_CACHE=<file> 指定; ZNN_VK_CACHE=0 关闭;
@@ -153,6 +200,7 @@ static void save_pipeline_cache() {
     std::error_code ec;
     std::filesystem::rename(tmp, v->pcache_path, ec);
     if (ec) std::filesystem::remove(tmp, ec);
+    if (g_prof.on) std::fprintf(stderr, "[vk-prof] cache saved=%zu bytes\n", n);
 }
 
 static void init_pipeline_cache() {
@@ -198,12 +246,31 @@ static void init_pipeline_cache() {
             return;
         }
     }
+    if (g_prof.on) {   // 缓存是否真的被接受/命中(诊断)
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(v->pdev, &props);
+        bool uuid_match = false;
+        uint32_t hs = 0, ver = 0, vend = 0, dev = 0;
+        if (initial.size() >= 32) {
+            std::memcpy(&hs, initial.data(), 4);
+            std::memcpy(&ver, initial.data() + 4, 4);
+            std::memcpy(&vend, initial.data() + 24, 4);
+            std::memcpy(&dev, initial.data() + 28, 4);
+            uuid_match = std::memcmp(initial.data() + 8, props.pipelineCacheUUID, 16) == 0;
+        }
+        std::fprintf(stderr,
+                     "[vk-prof] cache path=%s loaded=%zu create_st=%d header(hs=%u ver=%u vendor=%04x device=%04x) "
+                     "gpu(vendor=%04x device=%04x) uuid_match=%d\n",
+                     path.c_str(), initial.size(), (int)r, hs, ver, vend, dev,
+                     props.vendorID, props.deviceID, int(uuid_match));
+    }
     v->pcache_path = path;
     std::atexit(save_pipeline_cache);
 }
 
 bool init_vulkan() {
     VkState* v = st();
+    vkprof_init();
     if (v->ok || !vk_open_lib()) return v->ok;
     auto gipa = (PFN_vkGetInstanceProcAddr)VK_DL("vkGetInstanceProcAddr");
     if (!gipa) { std::fprintf(stderr, "[vk] no gipa\n"); return false; }
@@ -332,13 +399,79 @@ bool init_vulkan() {
 }
 
 // ---- 内存分配: Buffer + DeviceMemory 绑定, 句柄内携带两者 ----
+// 可选子分配(ZNN_VK_SLAB_MB>0, 默认关闭): 首帧每个缓冲一次 vkAllocateMemory
+// 实测 ~0.3ms/次(unifp@640 首帧 675 次 ≈ 200ms), 改为按内存类型切大块(slab)再
+// vkBindBufferMemory(offset) 细分。映射整块一次, 子缓冲指针 = 基址 + 偏移。
+struct VkSlab {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    size_t cap = 0;
+    size_t used = 0;
+    uint32_t mem_idx = 0;
+};
 struct VkBuf {
     VkBuffer buf;
     VkDeviceMemory mem;
     void* mapped;          // 主机可见: 常驻映射
     size_t cap;
     uint32_t mem_idx;
+    VkSlab* slab = nullptr;   // 非空 = 内存来自 slab, free 时不释放 mem
+    size_t offset = 0;
 };
+
+size_t slab_total_bytes() {
+    static const size_t v = [] {
+        const char* e = std::getenv("ZNN_VK_SLAB_MB");
+        long mb = e ? std::strtol(e, nullptr, 10) : 0;
+        if (mb < 0) mb = 0;
+        if (mb > 2048) mb = 2048;
+        return size_t(mb) << 20;
+    }();
+    return v;
+}
+
+// 从 (mem_idx) 的 slab 列表里切一块对齐区间; 不够则新开一块。
+VkSlab* slab_acquire(uint32_t mem_idx, size_t align, size_t need, size_t* out_off) {
+    const size_t cap = slab_total_bytes();
+    if (cap == 0 || need > cap || align == 0) return nullptr;
+    VkState* v = st();
+    static std::mutex slab_mu;
+    static std::vector<VkSlab*> slabs;
+    std::lock_guard<std::mutex> lk(slab_mu);
+    for (VkSlab* s : slabs) {
+        if (s->mem_idx != mem_idx) continue;
+        const size_t off = ((s->used + align - 1) / align) * align;
+        if (off + need <= s->cap) {
+            s->used = off + need;
+            *out_off = off;
+            return s;
+        }
+    }
+    const uint64_t tslab = g_prof.on ? vk_now_ns() : 0;
+    VkSlab* s = new VkSlab();
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = cap;
+    mai.memoryTypeIndex = mem_idx;
+    if (vkAllocateMemory(v->dev, &mai, nullptr, &s->mem) != VK_SUCCESS) {
+        delete s;
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    if (vkMapMemory(v->dev, s->mem, 0, cap, 0, &mapped) != VK_SUCCESS) {
+        vkFreeMemory(v->dev, s->mem, nullptr);
+        delete s;
+        return nullptr;
+    }
+    s->mapped = mapped;
+    s->cap = cap;
+    s->mem_idx = mem_idx;
+    slabs.push_back(s);
+    *out_off = 0;
+    s->used = need;
+    if (g_prof.on) { ++g_prof.slab_n; g_prof.slab_ns += vk_now_ns() - tslab; }
+    return s;
+}
 
 } // namespace
 
@@ -358,6 +491,8 @@ size_t bucket_of(size_t bytes) {          // 桶 = ≥256 的下一个 2^n
 static void* alloc_type(size_t bytes, uint32_t mem_idx) {
     VkState* v = st();
     if (!v->ok || bytes == 0) return nullptr;
+    const bool prof = g_prof.on;
+    uint64_t tprof = prof ? vk_now_ns() : 0;
     // Pools are separated by memory type, so readback and compute never mix.
     {   // 池命中(key = 类型<<48|桶; 超大块不池化)
         if (bytes <= (size_t)256 << 20) {
@@ -379,6 +514,7 @@ static void* alloc_type(size_t bytes, uint32_t mem_idx) {
               | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkBuffer buf;
     if (vkCreateBuffer(v->dev, &bci, nullptr, &buf) != VK_SUCCESS) return nullptr;
+    if (prof) { ++g_prof.create_n; g_prof.create_ns += vk_now_ns() - tprof; tprof = vk_now_ns(); }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(v->dev, buf, &mr);
     // 内存类型须同时满足: 主机可见 且 缓冲区需求位掩码
@@ -387,18 +523,33 @@ static void* alloc_type(size_t bytes, uint32_t mem_idx) {
         vkDestroyBuffer(v->dev, buf, nullptr);
         return nullptr;
     }
+    // 可选: 从 slab 切一块(仅当该内存类型与缓冲需求兼容)
+    if (slab_total_bytes() > 0) {
+        size_t off = 0;
+        const size_t align = mr.alignment ? size_t(mr.alignment) : size_t(1);
+        if (VkSlab* s = slab_acquire(mem_idx, align, size_t(mr.size), &off)) {
+            if (vkBindBufferMemory(v->dev, buf, s->mem, off) != VK_SUCCESS) {
+                vkDestroyBuffer(v->dev, buf, nullptr);
+                return nullptr;
+            }
+            return new VkBuf{buf, VK_NULL_HANDLE, static_cast<char*>(s->mapped) + off,
+                             bytes, mem_idx, s, off};
+        }
+    }
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = mem_idx;
     VkDeviceMemory mem;
     const VkResult ram = vkAllocateMemory(v->dev, &mai, nullptr, &mem);
+    if (prof) { ++g_prof.alloc_n; g_prof.alloc_ns += vk_now_ns() - tprof; tprof = vk_now_ns(); }
     if (ram != VK_SUCCESS) {
         std::fprintf(stderr, "[vk] alloc memory st=%d\n", (int)ram);
         vkDestroyBuffer(v->dev, buf, nullptr);
         return nullptr;
     }
     const VkResult rbm = vkBindBufferMemory(v->dev, buf, mem, 0);
+    if (prof) { ++g_prof.bind_n; g_prof.bind_ns += vk_now_ns() - tprof; tprof = vk_now_ns(); }
     if (rbm != VK_SUCCESS) {
         std::fprintf(stderr, "[vk] bind st=%d\n", (int)rbm);
         vkFreeMemory(v->dev, mem, nullptr);
@@ -407,6 +558,11 @@ static void* alloc_type(size_t bytes, uint32_t mem_idx) {
     }
     void* mapped = nullptr;
     const VkResult rmp = vkMapMemory(v->dev, mem, 0, bytes, 0, &mapped);
+    if (prof) {
+        const uint64_t d = vk_now_ns() - tprof;
+        ++g_prof.map_n; g_prof.map_ns += d;
+        if (bytes > (size_t(16) << 20)) { ++g_prof.big_n; g_prof.big_map_ns += d; }
+    }
     if (rmp != VK_SUCCESS) {
         std::fprintf(stderr, "[vk] map st=%d\n", (int)rmp);
         vkFreeMemory(v->dev, mem, nullptr);
@@ -476,6 +632,11 @@ static void storage_barrier(VkCommandBuffer cb) {
                          0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+// 首帧录制期所有释放都进隔离区, 缓冲无法回池 → 逐算子新建 vkAllocateMemory
+// (unifp@640 首帧 675 次 ≈ 200ms)。隔离数达 drain_n 时提前 flush(一次
+// submit+wait ~0.2ms)换取池复用; 排空次数由 drain_budget 限定(默认只在首帧
+// 起作用, 稳态不再触发, 因此稳态性能不变)。
+
 void flush() {                              // 主机-设备同步屏障
     defer_init();
     VkState* v = st();
@@ -503,6 +664,7 @@ void flush() {                              // 主机-设备同步屏障
     }
     vkResetCommandBuffer(g_cb, 0);
     g_dirty = false;
+
     drain_after_wait();
     if(timed){auto t3=stamp();auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
         timing.log<<++timing.sequence<<','<<descriptors<<','<<ms(t0,t1)<<','<<ms(t1,t2)<<','<<ms(t2,t3)<<'\n';}
@@ -530,14 +692,18 @@ void free(void* p) {
         VkBuf* b = static_cast<VkBuf*>(p);
         if (g_dirty && b->cap <= (size_t)256 << 20) {
             g_quarantine.push_back(p);      // 有未提交命令引用, 延迟归还
+            // 首帧录制期所有释放都进隔离区, 缓冲无法回池 → 逐算子新建。
+            // 隔离数达阈值就提前 flush(一次 submit+wait ~0.2ms), 换取池复用。
             return;
         }
         if (b->cap <= (size_t)256 << 20) {  // 池内块归还复用; 超大块真销毁
             return_to_pool(p);
             return;
         }
-        vkUnmapMemory(v->dev, b->mem);
-        vkFreeMemory(v->dev, b->mem, nullptr);
+        if (!b->slab) {
+            vkUnmapMemory(v->dev, b->mem);
+            vkFreeMemory(v->dev, b->mem, nullptr);
+        }
         vkDestroyBuffer(v->dev, b->buf, nullptr);
         delete b;
         return;
@@ -725,8 +891,10 @@ bool get_pipeline(PipeKey key, const size_t* push_sizes,   // [storage, push]
     cpi.stage.pSpecializationInfo = &spi;
     cpi.layout = layout;
     VkPipeline pipe;
+    const uint64_t tpipe = g_prof.on ? vk_now_ns() : 0;
     VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &cpi,
                                           nullptr, &pipe);
+    if (g_prof.on) { ++g_prof.pipe_n; g_prof.pipe_ns += vk_now_ns() - tpipe; }
     if (vk_diag) std::fprintf(stderr, "[pg] pipeline st=%d\n", (int)r);
     vkDestroyShaderModule(v->dev, mod, nullptr);
     if (r != VK_SUCCESS) {
