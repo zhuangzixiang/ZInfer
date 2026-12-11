@@ -97,6 +97,13 @@ extern decltype(&dnnl_convolution_forward_primitive_desc_create) conv_pd;
 extern decltype(&dnnl_pooling_forward_primitive_desc_create)     pool_pd;
 extern decltype(&dnnl_layer_normalization_forward_primitive_desc_create) ln_pd;
 extern decltype(&dnnl_batch_normalization_forward_primitive_desc_create)  bn_pd;
+// conv 尾部激活(post_ops; 符号缺失时融合路径回落, 卷积本身不受影响)
+extern decltype(&dnnl_post_ops_create)             post_ops_create;
+extern decltype(&dnnl_post_ops_append_eltwise)     post_ops_eltwise;
+extern decltype(&dnnl_post_ops_destroy)            post_ops_destroy;
+extern decltype(&dnnl_primitive_attr_create)       attr_create;
+extern decltype(&dnnl_primitive_attr_destroy)      attr_destroy;
+extern decltype(&dnnl_primitive_attr_set_post_ops) attr_set_post_ops;
 } // namespace onednn
 
 // ---- 后续新库在此添加 ----

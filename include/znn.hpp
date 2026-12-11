@@ -126,6 +126,7 @@ public:
 
     // ---- 卷积/池化(NCHW; w 形状 [out, in/groups, kh, kw]; k = {kh, kw}) ----
     static Tensor conv2d    (const Tensor& x, const Tensor& w, const Conv2dOptions& o = {});
+    static Tensor conv2d    (const Tensor& x, const Tensor& w, const Tensor& b, const Conv2dOptions& o = {});   // 融合偏置+尾部激活
     static Tensor max_pool2d(const Tensor& x, Shape k, const Pool2dOptions& o = {});
     static Tensor avg_pool2d(const Tensor& x, Shape k, const Pool2dOptions& o = {});
     static Tensor upsample2x_nearest(const Tensor& x);   // 最近邻 2×(NCHW)

@@ -589,3 +589,39 @@ err 全程同量级(unifp 1.2e-5×3+4.1e-5, yolo/unet 逐位不变)。
 ztestkit 终态: CPU 590 + VK 1154 **ALL GREEN**(注: optimizer_resume 在本
 工具沙箱内从工作区运行会因 %TEMP% 写策略误报, 从 TEMP 目录运行全绿,
 非产品缺陷)。
+
+## [S5] conv 尾部偏置+激活融合: 全后端对称算子 + modelkit 折叠(2026-12-12)
+
+机制: `Conv2dOptions.activation`(None/Relu/Silu) + `conv2d` 可选第三输入
+偏置 [O](内核内先加偏置再激活)。oneDNN 经 post_ops 进内核; CUDA gemm 路径
+单遍尾声内核, 直接内核/分组路径内联; VK shader 尾部分支; Metal simd 路径
+内联 + 尾声内核; ref/naive 同语义。训练上下文自动退化为 conv→add→激活组合
+保证反传。modelkit `FoldConvActivation`(推理副本): conv 单消费者直连
+silu/relu → 激活码写入 integers[7], 删除激活节点(yolo 163→106, unet 76→57;
+unifp 的 conv 后是通道维 LN 链, 折成 layernorm_silu, 无可折对象)。
+删除 Metal 专属 ConvFusedOptions 桥(架构债, [12-03] 遗留)。
+
+附带修复(存量): `ConvPlan::run` 参数表原固定槽位把空 BIAS 实参递给无偏置
+primitive(scratch 且无 bias 组合), oneDNN 内部堆破坏偶发 0xC0000374; 改为
+按需拼装。
+
+交错双二进制 A/B(HEAD DLL vs S5 DLL, 各 5 轮取中位, 两轮独立复测):
+
+| 模型 | cpu | vulkan | cuda |
+|---|---|---|---|
+| yolov8n@128 | 5.0→3.2 (**1.55×**, min 2.13×) | 26.8→13.6 (**1.96×**) | 2.29→1.78 (**1.29×**) |
+| unet@128 | 11.3→7.4 (**1.54×**) | 16.7→9.6 (**1.75×**) | 1.21→1.00 (**1.21×**) |
+| unifp@640 | 110→93 (**1.18×**, 第二轮 1.12×) | 219→191 (1.14×; 探针协议绝对值虚高) | 4.98→4.80 (1.04×) |
+
+unifp 收益全部来自偏置融合(86 conv 全部 3 输入, 旧探针每 conv 多一次
+广播 add); 激活折叠为零。err: yolo/unet/unifp × cpu/vk/cuda 全部
+1e-5 量级(6.2e-6~4.1e-5), 与基线带一致。
+ztestkit: CPU 静态版 6/6 轮 ALL GREEN(596 检查, 含新
+conv_activation_epilogue 算子级用例)。
+
+**存量缺陷告示(非本次引入)**: a1ea16c(HEAD) 干净 worktree 构建即可复现
+Layer create/forward/destroy 循环的堆破坏(gdb: "Heap block ... past
+requested size of 108", fast-fail 0xC0000374, 位置随布局漂移)。DLL 版
+ztestkit 全设备套件在新用例 convolution_fused_epilogue 处 ~4/4 触发。
+受害者块非 CRT 分配(AllocHook 零命中), 疑似 dnnl/pool 侧 108B 块被越界
+写 ~172B; 本沙箱无 pageheap/管理员权限, 待 WinDbg+PageHeap 专项排查。

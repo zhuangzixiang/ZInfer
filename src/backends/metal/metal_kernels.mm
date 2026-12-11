@@ -18,7 +18,6 @@
 #include <string>
 #include "operators/shared.hpp"
 #include "operators/batch_norm_options.hpp"
-#include "operators/conv_fused_options.hpp"
 #include "backends/metal/metal_conv_simd.hpp"
 #include <array>
 #include <list>
@@ -1641,7 +1640,8 @@ void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,b
 }
 }
 
-void conv2d_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+// 纯卷积主体(2 入; 图模式/路由/回退), 供 conv2d_metal 尾声路径复用
+static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
@@ -1723,28 +1723,41 @@ void conv2d_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                           MTLSizeMake(256, 1, 1));
 }
 
-// Inference epilogue. SIMD path stores final values directly; vendor/tiled
-// paths reuse the sole output buffer and fuse bias+SiLU in one dispatch.
-void conv2d_fused_metal(KernelContext& ctx,Span<const Tensor*> in,Span<Tensor*> out,const void* options) {
-    const auto& o=*static_cast<const ConvFusedOptions*>(options);
-    const auto route=conv_route(*in[0],*in[1],*out[0],o.conv);
-    if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow) {
-        simd_conv(in,out,o.conv,o.bias,o.silu,route==ConvRoute::SimdNarrow);return;
+// conv2d 入口: 可选 bias(in[2], [O]) + 尾部激活(Conv2dOptions.activation)。
+// SIMD 路内核直出(现仅 silu); 其余路由先纯卷积再一遍偏置+激活尾声。
+void conv2d_metal(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
+                  const void* options) {
+    const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
+    const bool bias = in.size() > 2;
+    const int act = int(o->activation);       // 0 none / 1 relu / 2 silu
+    if (bias || act != 0) {
+        const ConvRoute route = conv_route(*in[0], *in[1], *out[0], *o);
+        if ((route == ConvRoute::Simd || route == ConvRoute::SimdNarrow)
+            && o->activation != ConvActivation::Relu) {
+            simd_conv(in, out, *o, bias, o->activation == ConvActivation::Silu,
+                      route == ConvRoute::SimdNarrow);
+            return;
+        }
+        conv2d_metal_plain(ctx, in, out, options);
+        if (!out[0]->numel()) return;
+        static id<MTLComputePipelineState> epilogue = nil;
+        if (!epilogue) epilogue = device::pipeline(R"MSL(
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void conv_epilogue(device float* y [[buffer(0)]],device const float* b [[buffer(1)]],
+            constant int* p [[buffer(8)]],uint i [[thread_position_in_grid]]) {
+            if(i>=uint(p[0]))return;float v=y[i]+(p[3]?b[(i/p[2])%p[1]]:0.f);
+            y[i]=p[4]==1?(v>0.f?v:0.f):p[4]==2?v/(1.f+exp(-v)):v;
+          })MSL", "conv_epilogue");
+        const int pc[5] = {int(out[0]->numel()), int(out[0]->size(1)),
+                           int(out[0]->size(2) * out[0]->size(3)), bias ? 1 : 0, act};
+        const device::MBuf bufs[2] = {mbuf(*out[0]), mbuf(bias ? *in[2] : *out[0])};
+        device::dispatch_bufs(epilogue, bufs, 2, pc, sizeof(pc),
+                              MTLSizeMake(rup(out[0]->numel(), 256), 1, 1),
+                              MTLSizeMake(256, 1, 1));
+        return;
     }
-    conv2d_metal(ctx,in,out,&o.conv);
-    if(!out[0]->numel())return;
-    static id<MTLComputePipelineState> epilogue=nil;
-    if(!epilogue)epilogue=device::pipeline(R"MSL(
-      #include <metal_stdlib>
-      using namespace metal;
-      kernel void conv_epilogue(device float* y [[buffer(0)]],device const float* b [[buffer(1)]],
-        constant int* p [[buffer(8)]],uint i [[thread_position_in_grid]]) {
-        if(i>=uint(p[0]))return;float v=y[i]+(p[3]?b[(i/p[2])%p[1]]:0.f);
-        y[i]=p[4]?v/(1.f+exp(-v)):v;
-      })MSL","conv_epilogue");
-    const int pc[5]={int(out[0]->numel()),int(out[0]->size(1)),int(out[0]->size(2)*out[0]->size(3)),o.bias?1:0,o.silu?1:0};
-    const device::MBuf bufs[2]={mbuf(*out[0]),mbuf(o.bias?*in[2]:*out[0])};
-    device::dispatch_bufs(epilogue,bufs,2,pc,sizeof(pc),MTLSizeMake(rup(out[0]->numel(),256),1,1),MTLSizeMake(256,1,1));
+    conv2d_metal_plain(ctx, in, out, options);
 }
 
 void conv2d_grad_metal(const Tensor& x, const Tensor& w, const Tensor& g,

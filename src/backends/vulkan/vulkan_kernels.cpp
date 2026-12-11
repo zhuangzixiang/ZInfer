@@ -717,6 +717,7 @@ namespace {
 struct ConvPc {
     int32_t n, c, h, w, o, kh, kw, ho, wo;
     int32_t sh, sw, ph, pw, dh, dwd, g;
+    int32_t act, has_bias;
 };
 ConvPc conv_pc(const Tensor& x, const Tensor& wt, const Tensor& y,
                const Conv2dOptions& o) {
@@ -726,7 +727,24 @@ ConvPc conv_pc(const Tensor& x, const Tensor& wt, const Tensor& y,
                   (int32_t)o.stride[0], (int32_t)o.stride[1],
                   (int32_t)o.pad[0], (int32_t)o.pad[1],
                   (int32_t)o.dilation[0], (int32_t)o.dilation[1],
-                  (int32_t)o.groups};
+                  (int32_t)o.groups, int32_t(o.activation), 0};
+}
+// 1×1 GEMM 路径的偏置+激活尾声(原地同缓冲; 复用逐元素管线, 免独立图节点)
+void conv_gemm_epilogue(const Tensor* bias, const Conv2dOptions& o, Tensor& y) {
+    if (!bias && o.activation == ConvActivation::None) return;
+    Tensor yv = y;
+    if (bias) {
+        Tensor b4 = bias->reshape(Shape{1, bias->numel(), 1, 1});
+        const Tensor* ins[2] = {&yv, &b4};
+        Tensor* outs[1] = {&y};
+        elementwise({ins, 2}, {outs, 1}, 0);   // 广播加
+    }
+    if (o.activation != ConvActivation::None) {
+        const Tensor* ins[1] = {&yv};
+        Tensor* outs[1] = {&y};
+        elementwise({ins, 1}, {outs, 1},
+                    o.activation == ConvActivation::Relu ? 8 : 12);
+    }
 }
 } // namespace
 
@@ -735,6 +753,7 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x = *in[0];
     const Tensor& w = *in[1];
+    const Tensor* bias = in.size() > 2 ? in[2] : nullptr;
     Tensor& y = *out[0];
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
@@ -746,12 +765,15 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         struct {int32_t M,N,K,lda,ldb,ldc;} pc{M,N,K,K,N,N};
         bridge::dispatch(p,vhandle(w),vhandle(x),vhandle(y),&pc,sizeof(pc),
             (N+(big?63:31))/(big?64:32),(M+(big?63:127))/(big?64:128),1);
+        conv_gemm_epilogue(bias, *o, y);
         return;
     }
     void* p = bridge::get_pipeline(spirv::conv, spirv::conv_bytes, 0, 0, 4);
     require(p, "conv pipeline");
     ConvPc pc = conv_pc(x, w, y, *o);
-    const VBuf bufs[4] = {vhandle(x), vhandle(w), vhandle(x), vhandle(y)};
+    pc.has_bias = bias ? 1 : 0;
+    const VBuf bufs[4] = {vhandle(x), vhandle(w),
+                          bias ? vhandle(*bias) : vhandle(x), vhandle(y)};
     bridge::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),
                           (unsigned)grp(y.numel()), 1, 1);
 }

@@ -83,7 +83,6 @@ void layer_norm_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const 
 void batch_norm2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void cross_entropy_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void mse_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
-void conv2d_fused_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void conv2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void max_pool2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void avg_pool2d_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);

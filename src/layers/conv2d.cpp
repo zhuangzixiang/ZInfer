@@ -1,5 +1,7 @@
 // Conv2d: 2D 卷积层(NCHW); kaiming 风格初始化; groups>1 时权重为
 // [O, C/groups, KH, KW](conv2d 算子原生支持分组, 工厂此前漏建分组形状)
+// 推理期偏置+激活经 Conv2dOptions.activation 融合进卷积内核(全后端);
+// 训练期由 Tensor::conv2d 自动退化为组合形式保证反传。
 #include "layers/layers.hpp"
 #include "znn_internal.hpp"
 #include "op_dispatcher.hpp"
@@ -7,33 +9,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include "operators/conv_fused_options.hpp"
 #include "backend_slots.hpp"
 
 namespace znn {
-
-namespace {
-void fused_infer(Span<const TensorMeta*> in,const void* opts,ShapeList& shapes) {
-    OpDispatcher::instance().find("conv2d")->infer(in,&static_cast<const ConvFusedOptions*>(opts)->conv,shapes);
-}
-void fused_ref(KernelContext&,Span<const Tensor*> in,Span<Tensor*> out,const void* opts) {
-    const auto& o=*static_cast<const ConvFusedOptions*>(opts);
-    Tensor y=Tensor::conv2d(*in[0],*in[1],o.conv);
-    if(o.bias)y=Tensor::add(y,*in[2]);
-    *out[0]=o.silu?Activator::silu(y):y;
-}
-const Operator fused_conv={"conv2d_epilogue",fused_infer,nullptr,fused_ref,
-    {nullptr,nullptr,ZNN_METAL_K(conv2d_fused_metal),nullptr},sizeof(ConvFusedOptions)};
-bool use_fused_conv(const Tensor& x,bool bias,bool silu) {
-    const char* flag=std::getenv("ZNN_METAL_FUSION");
-    return x.device()==Device::Metal && !Runtime::grad_enabled() && (bias||silu)
-        && flag && std::strcmp(flag,"0")!=0;
-}
-Tensor fused_apply(const Tensor& x,const Tensor& w,const Tensor& b,const Conv2dOptions& o,bool silu) {
-    const Tensor* inputs[]={&x,&w,&b};const ConvFusedOptions options{o,bool(b),silu};
-    return OpDispatcher::instance().run(&fused_conv,{inputs,b?3u:2u},&options);
-}
-}
 
 // Only this private object can access the snapshot. params() always returns
 // the original trainable tensors; callers cannot mutate the packed contents.
@@ -55,7 +33,8 @@ struct Conv2dLayer::InferenceState final : PreparedKernel {
                  Span<Tensor*> out, const void* options) override {
         if(ctx.device!=Device::CPU)return false; // Native GPU kernels share snapshot semantics.
         if(!cpu_plan)cpu_plan=std::make_unique<onednn::PreparedConv2d>();
-        return onednn::conv2d(*in[0],*in[1],*out[0],
+        const Tensor* b = in.size() > 2 ? in[2] : nullptr;
+        return onednn::conv2d(*in[0],*in[1],b,*out[0],
                              *static_cast<const Conv2dOptions*>(options),cpu_plan.get());
     }
 };
@@ -93,19 +72,26 @@ Tensor Conv2dLayer::forward_impl(const Tensor& x,bool silu) {
         if(Runtime::grad_enabled())
             throw std::runtime_error("znn: prepared convolution requires grad_enabled(false)");
         inference_->migrate(x.device());
-        if(use_fused_conv(x,has_bias_,silu))return fused_apply(x,inference_->weight,inference_->bias,options_,silu);
+        Conv2dOptions o = options_;
+        o.activation = silu ? ConvActivation::Silu : ConvActivation::None;
+        if(has_bias_) {
+            // 快照偏置 [1,O,1,1] → 算子入参 [O]; 具名视图免临时生命周期陷阱
+            Tensor bview = inference_->bias.reshape(Shape{w_.size(0)});
+            const Tensor* inputs[]={&x,&inference_->weight,&bview};
+            return OpDispatcher::instance().run(
+                OpDispatcher::instance().find("conv2d"),{inputs,3},&o,inference_.get());
+        }
         const Tensor* inputs[]={&x,&inference_->weight};
-        static const Operator* op=OpDispatcher::instance().find("conv2d");
-        Tensor y=OpDispatcher::instance().run(op,{inputs,2},&options_,inference_.get());
-        if(has_bias_)y=Tensor::add(y,inference_->bias);
-        return silu?Activator::silu(y):y;
+        return OpDispatcher::instance().run(
+            OpDispatcher::instance().find("conv2d"),{inputs,2},&o,inference_.get());
     }
     migrate_to_device(w_, x.device());
     migrate_to_device(b_, x.device());
-    if(use_fused_conv(x,has_bias_,silu))return fused_apply(x,w_,b_,options_,silu);
-    Tensor y = Tensor::conv2d(x, w_, options_);
-    if(has_bias_)y=Tensor::add(y,b_);
-    return silu?Activator::silu(y):y;    // b 按 [1,C,1,1] 广播
+    Conv2dOptions o = options_;
+    o.activation = silu ? ConvActivation::Silu : ConvActivation::None;
+    if (!has_bias_) return Tensor::conv2d(x, w_, o);
+    Tensor bview = b_.reshape(Shape{w_.size(0)});   // [1,O,1,1] → [O]
+    return Tensor::conv2d(x, w_, bview, o);
 }
 
 std::vector<Tensor> Conv2dLayer::params() const {

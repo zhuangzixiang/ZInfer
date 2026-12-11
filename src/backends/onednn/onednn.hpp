@@ -32,20 +32,20 @@ bool softmax(Span<const Tensor*> in, Span<Tensor*> out, int64_t dim);
 bool gemm(const float* A, int lda, const float* B, int ldb,
           float* C, int ldc, int M, int N, int K, bool trans_b);
 
-// 卷积(NCHW/OIHW, 分组不支持→false)
+// 卷积(NCHW/OIHW, 分组不支持→false); bias 可选 [O], 尾部激活经 post_ops 进内核
 // The owner supplies a private immutable weight snapshot for this object's
 // entire lifetime. Refreshing weights must destroy/recreate this plan.
 class PreparedConv2d {
 public:
     PreparedConv2d();
     ~PreparedConv2d();
-    bool run(const Tensor&, const Tensor&, Tensor&, const Conv2dOptions&,
+    bool run(const Tensor&, const Tensor&, const Tensor* bias, Tensor&, const Conv2dOptions&,
              const_dnnl_memory_desc_t, const_dnnl_memory_desc_t, const_dnnl_memory_desc_t);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-bool conv2d(const Tensor& x, const Tensor& w, Tensor& y,
+bool conv2d(const Tensor& x, const Tensor& w, const Tensor* bias, Tensor& y,
             const Conv2dOptions& o, PreparedConv2d* prepared = nullptr);
 
 // 池化(kernel {kh,kw}; avg 除以有效元素数)

@@ -133,6 +133,35 @@ ZTK_CASE(convolution_fused_epilogue, false) {
     }
 }
 
+ZTK_CASE(conv_activation_epilogue, false) {
+    // 算子级: conv2d(x, w, b, o.activation) ≡ 卷积+偏置广播+独立激活(全后端);
+    // 覆盖 [O] 偏置的临时视图与具名视图两种入参形态
+    struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
+    Runtime::set_grad_enabled(false);
+    Conv2dOptions o;o.pad={1,1};
+    for(int act:{0,1,2})for(bool named:{false,true}) {
+        auto x=on(ztk_dev,Tensor::randn({2,6,9,35},1921));
+        auto w=on(ztk_dev,Tensor::randn({17,6,3,3},1922));
+        auto b4=on(ztk_dev,Tensor::randn({1,17,1,1},1923));
+        Conv2dOptions plain;plain.pad={1,1};
+        Tensor ref=Tensor::conv2d(x,w,plain);
+        ref=Tensor::add(ref,b4);
+        if(act==1)ref=Activator::relu(ref);
+        if(act==2)ref=Activator::silu(ref);
+        o.activation=ConvActivation(act);
+        Tensor y;
+        if(named) {
+            Tensor b1=b4.reshape(Shape{17});   // 具名视图
+            y=Tensor::conv2d(x,w,b1,o);
+        } else {
+            y=Tensor::conv2d(x,w,b4.reshape(Shape{17}),o);   // 临时视图(全表达式存活)
+        }
+        check(max_diff(back(y),back(ref))<3e-5,
+              std::string("conv2d fused bias+act code=")+std::to_string(act)
+              +(named?" named view":" temp view"));
+    }
+}
+
 ZTK_CASE(matrix_library_boundaries, false) {
     for(int m:{1,7,17})for(int n:{3,16,33})for(int k:{15,33}) {
         auto a=Tensor::randn({m+2,k},1910).slice(0,1,m+1);

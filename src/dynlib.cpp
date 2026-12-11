@@ -109,6 +109,12 @@ decltype(&dnnl_convolution_forward_primitive_desc_create) conv_pd = nullptr;
 decltype(&dnnl_pooling_forward_primitive_desc_create)     pool_pd = nullptr;
 decltype(&dnnl_layer_normalization_forward_primitive_desc_create) ln_pd = nullptr;
 decltype(&dnnl_batch_normalization_forward_primitive_desc_create)  bn_pd = nullptr;
+decltype(&dnnl_post_ops_create)             post_ops_create = nullptr;
+decltype(&dnnl_post_ops_append_eltwise)     post_ops_eltwise = nullptr;
+decltype(&dnnl_post_ops_destroy)            post_ops_destroy = nullptr;
+decltype(&dnnl_primitive_attr_create)       attr_create = nullptr;
+decltype(&dnnl_primitive_attr_destroy)      attr_destroy = nullptr;
+decltype(&dnnl_primitive_attr_set_post_ops) attr_set_post_ops = nullptr;
 
 #define ZNN_DLSYM_DNNL(field, name)                                             onednn::field = reinterpret_cast<decltype(onednn::field)>(                      ZNN_DLSYM(h, name))
 
@@ -185,6 +191,12 @@ bool available_onednn() {
             ZNN_DLSYM_DNNL(pool_pd, "dnnl_pooling_forward_primitive_desc_create");
             ZNN_DLSYM_DNNL(ln_pd, "dnnl_layer_normalization_forward_primitive_desc_create");
             ZNN_DLSYM_DNNL(bn_pd, "dnnl_batch_normalization_forward_primitive_desc_create");
+            ZNN_DLSYM_DNNL(post_ops_create, "dnnl_post_ops_create");
+            ZNN_DLSYM_DNNL(post_ops_eltwise, "dnnl_post_ops_append_eltwise");
+            ZNN_DLSYM_DNNL(post_ops_destroy, "dnnl_post_ops_destroy");
+            ZNN_DLSYM_DNNL(attr_create, "dnnl_primitive_attr_create");
+            ZNN_DLSYM_DNNL(attr_destroy, "dnnl_primitive_attr_destroy");
+            ZNN_DLSYM_DNNL(attr_set_post_ops, "dnnl_primitive_attr_set_post_ops");
             ok = engine_create && stream_create && execute && sgemm && eltwise_pd
                  && conv_pd && md_create && memory_create;
             if (ok) {   // 一次性创建并常驻(小算子高频调用的开销大头)

@@ -354,10 +354,18 @@ void mse_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const v
 }
 
 // ---- conv2d(每线程一个输出元素, 直接朴素含分组) ----
-__global__ void conv2d_k(const float* x, const float* w, float* y,
+// 尾部偏置+激活(b 为空指针时跳过; act: 0 无 / 1 relu / 2 silu)
+__device__ __forceinline__ float conv_tail(float v, const float* b, int oc, int act) {
+    if (b) v += b[oc];
+    if (act == 1) return v > 0.f ? v : 0.f;
+    if (act == 2) return v / (1.f + expf(-v));
+    return v;
+}
+__global__ void conv2d_k(const float* x, const float* w, const float* b, float* y,
                          int N, int C, int H, int W, int O, int KH, int KW,
                          int HO, int WO,
-                         int sh, int sw, int ph, int pw, int dh, int dw, int G) {
+                         int sh, int sw, int ph, int pw, int dh, int dw, int G,
+                         int act) {
     const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
     const int64_t total = (int64_t)N * O * HO * WO;
     if (i >= total) return;
@@ -383,7 +391,7 @@ __global__ void conv2d_k(const float* x, const float* w, float* y,
             }
         }
     }
-    y[i] = acc;
+    y[i] = conv_tail(acc, b, int(oc), act);
 }
 
 // NCHW im2col: adjacent threads visit adjacent spatial positions. Columns
@@ -478,11 +486,32 @@ void avg_pool_grad_cuda(const float* g, float* dx, long long total,
                                                kh, kw, sh, sw, ph, pw);
 }
 
+namespace {
+// GEMM 路径的偏置+激活尾声(cuBLAS 无 epilogue; 单遍原地写出)
+__global__ void conv_gemm_tail_k(float* y, const float* b,
+                                 long long total, int plane, int O, int act) {
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float v = y[i] + (b ? b[(i / plane) % O] : 0.f);
+    y[i] = act == 1 ? (v > 0.f ? v : 0.f) : act == 2 ? v / (1.f + expf(-v)) : v;
+}
+void conv_epilogue(const Tensor& bias, const Conv2dOptions& o, Tensor& y) {
+    if (!bias && o.activation == ConvActivation::None) return;
+    const long long n = y.numel();
+    const int plane = int(y.size(2) * y.size(3)), O = int(y.size(1));
+    conv_gemm_tail_k<<<unsigned((n + kBlock - 1) / kBlock), kBlock, 0,
+                       znn::cuda_backend::stream()>>>(
+        dptr(y), bias ? dptr(bias) : nullptr, n, plane, O,
+        int(o.activation));
+}
+}
+
 void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                  const void* options) {
     Tensor xm = in[0]->is_contiguous() ? *in[0] : in[0]->clone();   // 视图材料化
     Tensor wm = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
+    const Tensor& bias = in.size() > 2 ? *in[2] : Tensor{};
     const Tensor& x = xm;
     const Tensor& w = wm;
     Tensor& y = *out[0];
@@ -492,6 +521,7 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     const int G = o->groups, Cg = C / G, Og = O / G;
     const int64_t M = (int64_t)N * HO * WO;
     const int CK = C * KH * KW;
+    const int act = int(o->activation);
 
     if (KH == 1 && KW == 1 && o->stride[0] == 1 && o->stride[1] == 1
         && o->pad[0] == 0 && o->pad[1] == 0) {
@@ -501,16 +531,16 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                            dptr(x)+((int64_t)n*C+g*Cg)*H*W,H*W,
                            dptr(y)+((int64_t)n*O+g*Og)*H*W,H*W,
                            Og,H*W,Cg,false,ctx.precision);
-        if(ok) return;
+        if(ok){conv_epilogue(bias,*o,y);return;}
     }
     if (G > 1) {
         // 分组走直接内核: im2col 列切片路径在 kit 矩阵对拍中暴露数值错
         // (ztestkit conv2d groups), 朴素内核与 CPU ref 逐位一致
         conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
-            dptr(x), dptr(w), dptr(y),
+            dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
             N, C, H, W, O, KH, KW, HO, WO,
             o->stride[0], o->stride[1], o->pad[0], o->pad[1],
-            o->dilation[0], o->dilation[1], G);
+            o->dilation[0], o->dilation[1], G, act);
         return;
     }
 
@@ -523,14 +553,14 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
     for(int n=0;n<N && ok;++n)
         ok=gemm_cuda(dptr(w),CK,dptr(col)+int64_t(n)*CK*spatial,spatial,
                      dptr(y)+int64_t(n)*O*spatial,spatial,O,spatial,CK,false,ctx.precision);
-    if(ok)return;
+    if(ok){conv_epilogue(bias,*o,y);return;}
 
     // 兜底: 朴素卷积(cuBLAS 缺失或 GEMM 失败)
     conv2d_k<<<static_cast<unsigned>((y.numel() + kBlock - 1) / kBlock), kBlock, 0, znn::cuda_backend::stream()>>>(
-        dptr(x), dptr(w), dptr(y),
+        dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
         N, C, H, W, O, KH, KW, HO, WO,
         o->stride[0], o->stride[1], o->pad[0], o->pad[1],
-        o->dilation[0], o->dilation[1], G);
+        o->dilation[0], o->dilation[1], G, act);
 }
 
 // ---- max/avg pool(每线程一个输出元素) ----

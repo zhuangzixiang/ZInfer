@@ -3,6 +3,7 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#include <cmath>
 
 namespace znn {
 
@@ -12,13 +13,24 @@ static void conv2d_infer(Span<const TensorMeta*> in, const void* options,
                          ShapeList& outs) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Shape& x = *in[0]->shape;                       // {N,C,H,W}
-    const Shape& w = *in[1]->shape;                       // {O,C,KH,KW}
+    const Shape& w = *in[1]->shape;                       // {O,C/groups,KH,KW}
     if (x.rank != 4 || w.rank != 4 || x[1] != w[1] * o->groups || w[0] % o->groups != 0) {
         throw std::runtime_error("znn: conv2d expects NCHW x [O, C/groups, KH, KW]");
     }
+    if (in.size() > 2 && (in[2]->shape->rank != 1 || in[2]->shape->dims[0] != w[0]))
+        throw std::runtime_error("znn: conv2d bias expects [O]");
     const int64_t ho = (x[2] + 2 * o->pad[0] - o->dilation[0] * (w[2] - 1) - 1) / o->stride[0] + 1;
     const int64_t wo = (x[3] + 2 * o->pad[1] - o->dilation[1] * (w[3] - 1) - 1) / o->stride[1] + 1;
     outs.push_back(Shape{x[0], w[0], ho, wo});
+}
+
+// 尾部激活引用(各后端内核与之一致: 先加 bias 再激活)
+static float conv_activate(float v, ConvActivation a) {
+    switch (a) {
+    case ConvActivation::Relu: return v > 0.f ? v : 0.f;
+    case ConvActivation::Silu: return v / (1.f + std::exp(-v));
+    default: return v;
+    }
 }
 
 static void conv2d_ref(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
@@ -31,12 +43,14 @@ void conv2d_naive(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x = *in[0];
     const Tensor& w = *in[1];
+    const Tensor& b = in.size() > 2 ? *in[2] : Tensor{};
     Tensor& y = *out[0];
     const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t O = w.size(0), KH = w.size(2), KW = w.size(3);
     const int64_t HO = y.size(2), WO = y.size(3);
     const float* xp = x.data<float>();
     const float* wp = w.data<float>();
+    const float* bp = b ? b.data<float>() : nullptr;
     float* yp = y.data<float>();
     const int64_t* xs = x.strides();
     const int64_t G = o->groups;
@@ -45,6 +59,7 @@ void conv2d_naive(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t oc = 0; oc < O; ++oc) {
             const int64_t g = oc / Og;                      // 输出通道所属组
+            const float bias = bp ? bp[oc] : 0.f;
             for (int64_t ho = 0; ho < HO; ++ho) {
                 for (int64_t wo = 0; wo < WO; ++wo) {
                     float acc = 0.f;
@@ -56,13 +71,13 @@ void conv2d_naive(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                                 const int64_t j = wo * o->stride[1] + kj * o->dilation[1] - o->pad[1];
                                 if (j < 0 || j >= W) continue;
                                 acc += xp[n * xs[0] + c * xs[1] + i * xs[2] + j * xs[3]]
-                         * wp[(((int64_t)oc * Cg + (c - g * Cg)) * KH + ki) * KW + kj];
+                             * wp[(((int64_t)oc * Cg + (c - g * Cg)) * KH + ki) * KW + kj];
                     // 组内局部通道索引(c - g*Cg): 此前用全局 c, 分组时
                     // 权重越组读取(ZNN_FORCE_REF 下分组卷积一直算错, 存量 bug)
                             }
                         }
                     }
-                    yp[((n * O + oc) * HO + ho) * WO + wo] = acc;
+                    yp[((n * O + oc) * HO + ho) * WO + wo] = conv_activate(acc + bias, o->activation);
                 }
             }
         }
@@ -76,6 +91,12 @@ static void conv2d_grad(BackwardContext& c) {
     const Tensor& g = *c.grad_outputs[0];
     Tensor& dx = *c.grad_inputs[0];
     Tensor& dw = *c.grad_inputs[1];
+    // 可选 bias 梯度 = 对 {N,HO,WO} 全约(公共 API 在 grad 上下文走组合,
+    // 直达此处的仅为防御路径); 融合激活不可微, 公共入口已保证不进入
+    if (c.saved_inputs.size() > 2) {
+        *c.grad_inputs[2] = Tensor::sum(Tensor::sum(Tensor::sum(g, 0, true), 3, true), 2, true)
+                                .reshape(Shape{w.size(0)});
+    }
     const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t O = w.size(0), KH = w.size(2), KW = w.size(3);
     const int64_t HO = g.size(2), WO = g.size(3);
@@ -149,9 +170,35 @@ const Operator g_conv2d_operator = {
 };
 
 Tensor Tensor::conv2d(const Tensor& x, const Tensor& w, const Conv2dOptions& options) {
+    if (Runtime::grad_enabled() && options.activation != ConvActivation::None) {
+        // 训练上下文组合执行, 保证激活反传正确(融合仅是推理通道)
+        Conv2dOptions plain = options;
+        plain.activation = ConvActivation::None;
+        Tensor y = Tensor::conv2d(x, w, plain);
+        return options.activation == ConvActivation::Relu ? Activator::relu(y)
+                                                          : Activator::silu(y);
+    }
     const Tensor* ins[2] = {&x, &w};
     return OpDispatcher::instance().run(&g_conv2d_operator,
                                         Span<const Tensor*>(ins, 2), &options);
+}
+
+// bias + 尾部激活重载: 推理上下文直发融合算子(内核内加偏置再激活, 全后端);
+// 训练上下文退化为 conv→add→激活 的组合形式, 反传走既有算子梯度。
+Tensor Tensor::conv2d(const Tensor& x, const Tensor& w, const Tensor& b,
+                      const Conv2dOptions& options) {
+    if (!Runtime::grad_enabled()) {
+        const Tensor* ins[3] = {&x, &w, &b};
+        return OpDispatcher::instance().run(&g_conv2d_operator,
+                                            Span<const Tensor*>(ins, 3), &options);
+    }
+    Tensor y = Tensor::conv2d(x, w, options);
+    y = Tensor::add(y, b.reshape({1, w.size(0), 1, 1}));
+    switch (options.activation) {
+    case ConvActivation::Relu: return Activator::relu(y);
+    case ConvActivation::Silu: return Activator::silu(y);
+    default: return y;
+    }
 }
 
 } // namespace znn

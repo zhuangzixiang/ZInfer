@@ -73,11 +73,17 @@ struct Shape {
 
 // ---------------------------------------------------------------- 运算选项
 
+// 卷积尾部激活(推理融合通道): 后端内核直接输出激活值, 免独立算子
+// 一次内存往返; 训练上下文(grad 开启)由 Tensor::conv2d 自动退化为
+// 卷积+激活的组合形式保证反传正确。
+enum class ConvActivation : uint8_t { None = 0, Relu = 1, Silu = 2 };
+
 struct Conv2dOptions {
     Shape pad      = {0, 0};     // 输入四周补零: {上下, 左右} 行/列数
     Shape stride   = {1, 1};     // 滑动窗口每次移动: {纵向, 横向}
     Shape dilation = {1, 1};     // 空洞卷积: 核内元素间隔
     int64_t groups = 1;          // 分组卷积组数(1=普通卷积)
+    ConvActivation activation = ConvActivation::None;   // 尾部激活(默认无)
 };
 
 struct Pool2dOptions {

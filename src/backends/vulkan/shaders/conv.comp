@@ -1,18 +1,20 @@
 #version 450
 // conv2d: OP=0 前向 / OP=1 dw 梯度 / OP=2 dx 梯度
 // (直接朴素法, 与 CUDA conv2d_k/conv2d_dw_k/conv2d_dx_k 逐行同构, 无原子)
+// 前向可选尾部: bias(binding2 复用) + 激活(act: 0 无 / 1 relu / 2 silu)
 layout(local_size_x = 256) in;
 
 layout(constant_id = 0) const int OP = 0;
 
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer Wt { float wt[]; };
-layout(binding = 2) readonly buffer G { float g[]; };      // 梯度(OP1/2)
+layout(binding = 2) readonly buffer G { float g[]; };      // 梯度(OP1/2) / 前向偏置(OP0)
 layout(binding = 3) buffer Y { float y[]; };               // 前向输出 / dx
 
 layout(push_constant) uniform Pc {
     int n, c, h, w, o, kh, kw, ho, wo;
     int sh, sw, ph, pw, dh, dwd, g;                        // dwd=dilation_w(dw 与名字冲突)
+    int act, has_bias;
 } pc;
 
 void conv_fwd() {
@@ -41,7 +43,8 @@ void conv_fwd() {
             }
         }
     }
-    y[i] = acc;
+    if (pc.has_bias != 0) acc += g[oc];
+    y[i] = pc.act == 1 ? max(acc, 0.0) : pc.act == 2 ? acc / (1.0 + exp(-acc)) : acc;
 }
 
 void conv_dw() {

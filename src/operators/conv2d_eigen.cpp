@@ -1,6 +1,8 @@
 // conv2d 的 Eigen 快速内核(kernels[CPU] 槽位): im2col + Eigen GEMM;
 // 与 ref 的数值一致性由对拍测试保证(朴素路径见 conv2d.cpp)
+// bias + 尾部激活: oneDNN 成功时经 post_ops 进内核; 回退路径一遍补齐。
 #include "shared.hpp"
+#include <cmath>
 #include <Eigen/Dense>
 #include <vector>
 
@@ -10,14 +12,31 @@ namespace znn {
 void conv2d_naive(KernelContext& ctx, Span<const Tensor*> in,
                   Span<Tensor*> out, const void* options);
 
+namespace {
+// 尾部偏置+激活一遍写出(回退路径; 与内核语义一致: 先偏置后激活)
+void conv_epilogue(Tensor& y, const Tensor* bias, ConvActivation act) {
+    if (!bias && act == ConvActivation::None) return;
+    const int64_t O = y.size(1), plane = y.size(2) * y.size(3), n = y.numel();
+    float* yp = y.data<float>();
+    const float* bp = bias ? bias->data<float>() : nullptr;
+    #pragma omp parallel for if(n > 65536)
+    for (int64_t i = 0; i < n; ++i) {
+        float v = yp[i] + (bp ? bp[(i / plane) % O] : 0.f);
+        yp[i] = act == ConvActivation::Relu ? (v > 0.f ? v : 0.f)
+               : act == ConvActivation::Silu ? v / (1.f + std::exp(-v)) : v;
+    }
+}
+}
+
 static void conv2d_eigen(KernelContext&, Span<const Tensor*> in,
                          Span<Tensor*> out, const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x = *in[0];
     const Tensor& w = *in[1];
+    const Tensor* bias = in.size() > 2 ? in[2] : nullptr;
     Tensor& y = *out[0];
     const bool fast = x.is_contiguous() && w.is_contiguous() && y.is_contiguous();
-    if (fast && onednn::conv2d(x, w, y, *o)) return;
+    if (fast && onednn::conv2d(x, w, bias, y, *o)) return;
     if (!fast) {
         KernelContext c{Device::CPU, nullptr};
         conv2d_naive(c, in, out, options);
@@ -41,6 +60,7 @@ static void conv2d_eigen(KernelContext&, Span<const Tensor*> in,
                 Eigen::Map<Mat>(dst,Og,HO*WO).noalias()=Eigen::Map<const Mat>(a,Og,Cg)*Eigen::Map<const Mat>(b,Cg,H*W);
             }
         }
+        conv_epilogue(y, bias, o->activation);
         return;
     }
     if(Cg==1 && Og==1) {
@@ -54,6 +74,7 @@ static void conv2d_eigen(KernelContext&, Span<const Tensor*> in,
                 yp[row*WO+wo]=sum;
             }
         }
+        conv_epilogue(y, bias, o->activation);
         return;
     }
     std::vector<float> col_buf(static_cast<size_t>(Cg * KH * KW * HO * WO));
@@ -82,6 +103,7 @@ static void conv2d_eigen(KernelContext&, Span<const Tensor*> in,
         y_out.noalias() = w_row * x_col;
     }
     }
+    conv_epilogue(y, bias, o->activation);
 }
 
 KernelFunction conv2d_cpu_kernel() {
