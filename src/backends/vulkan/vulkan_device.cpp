@@ -119,6 +119,7 @@ struct VkState {
     uint32_t host_mem_idx = UINT32_MAX;    // 系统内存(小分配: CPU 写缓存 + L2 吸收)
     uint32_t local_mem_idx = UINT32_MAX;  // BAR 显存(大分配: GPU 直读 VRAM)
     uint32_t read_mem_idx = UINT32_MAX;   // CPU cached coherent readback
+    uint32_t shared_bytes = 0;            // 每工作组共享内存上限(分块内核按此裁剪)
     bool ok = false;
     std::mutex mu;                       // 提交串行化(v1 单队列)
     // 缓冲池: 尺寸桶(2^n)空闲链表 —— 每调用 vkCreateBuffer+AllocateMemory
@@ -377,6 +378,9 @@ bool init_vulkan() {
     if (v->host_mem_idx == UINT32_MAX) v->host_mem_idx = v->local_mem_idx;
     if (v->host_mem_idx == UINT32_MAX) return false;
     if (v->read_mem_idx == UINT32_MAX) v->read_mem_idx = v->host_mem_idx;
+    VkPhysicalDeviceProperties dev_props{};
+    vkGetPhysicalDeviceProperties(v->pdev, &dev_props);
+    v->shared_bytes = dev_props.limits.maxComputeSharedMemorySize;
 
     VkCommandPoolCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -997,6 +1001,8 @@ void copy_device_to_device_off(void* dst, uint64_t doff, const void* src,
 void memset0(void* p, size_t bytes) {
     device::fill0(device::buf_of(p), bytes);
 }
+
+size_t shared_memory_bytes() { return st()->shared_bytes; }
 
 // ---- 内核桥(隐藏 Vk* 类型; kernels 文件经不透明句柄使用) ----
 namespace device_bridge {

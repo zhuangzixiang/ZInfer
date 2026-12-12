@@ -31,11 +31,14 @@
 #include "backends/vulkan/gen/norm.h"
 #include "backends/vulkan/gen/loss.h"
 #include "backends/vulkan/gen/conv.h"
+#include "backends/vulkan/gen/conv_tile.h"
 #include "backends/vulkan/gen/pool.h"
 #include "backends/vulkan/gen/attention.h"
 #include "operators/shared.hpp"
 #include "operators/batch_norm_options.hpp"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 #include <stdexcept>
@@ -746,6 +749,49 @@ void conv_gemm_epilogue(const Tensor* bias, const Conv2dOptions& o, Tensor& y) {
                     o.activation == ConvActivation::Relu ? 8 : 12);
     }
 }
+
+// ---- 空间卷积 implicit GEMM 路由(shaders/conv_tile.comp) ----
+// 线程块 32×8, 每线程 TM×TN 寄存器块 → 工作组算 (8·TM) 通道 × (32·TN) 位置。
+// 分块按实测代价选: 总代价 = 波数 ceil(工作组数 / kConvWave) × K × 单位代价
+// (kConvTiles::cost, 每工作组每 K 元素) —— 小块并行度高、大块效率高,
+// 边角余数计入工作组数。
+constexpr int kConvTileTaps = 128;    // 通用路径的抽头数上限(= 着色器 TAPS_MAX)
+constexpr int kConvTileTbk = 16;      // 单段核的抽头数上限(= 着色器通用段长)
+constexpr int kConvWave = 64;         // 每波可同时运行的工作组数(桌面独显量级)
+struct ConvTile { int tm, tn, cost; };
+// cost: 1x1 = 100 的相对代价 —— RTX 4070 Ti SUPER 上 29 个形状 × 10 种分块逐个
+// 固定(ZNN_VK_CONV_TILE)实测, 按上式最小二乘拟合(选块总遗憾 0.3%)。
+// 换着色器或换 GPU 量级后须重标。
+constexpr ConvTile kConvTiles[] = {{1, 1, 100}, {1, 2, 140}, {2, 1, 134}, {2, 2, 190},
+                                   {2, 4, 177}, {4, 2, 175}, {4, 4, 226}, {4, 8, 513},
+                                   {8, 4, 333}, {8, 8, 932}};
+
+// 选中返回 true 并给出 TM/TN; 无可用块(共享内存不足)返回 false
+bool conv_tile_select(int64_t m, int64_t spatial, int64_t k, int64_t taps,
+                      int64_t batches, int& tm, int& tn) {
+    // ZNN_VK_CONV_TILE: "0" 强制朴素核; "TMxTN" 固定分块(同二进制对照用)
+    const char* forced = std::getenv("ZNN_VK_CONV_TILE");
+    if (forced && !*forced) forced = nullptr;
+    const size_t shared_cap = shared_memory_bytes();
+    const int tbk = taps <= kConvTileTbk ? int(taps) : kConvTileTbk;   // 每步抽头数
+    int64_t best = -1;
+    for (const ConvTile& t : kConvTiles) {
+        // 双缓冲 × (抽头行 + 1 个废弃行) × 向量数 + 通用路径的抽头表
+        const size_t shared = 2 * size_t(tbk + 1) * (8 * t.tm + 32 * t.tn) * sizeof(float)
+                            + 2 * kConvTileTaps * sizeof(int32_t);
+        if (shared > shared_cap) continue;
+        if (forced) {
+            int ftm = 0, ftn = 0;
+            if (std::sscanf(forced, "%dx%d", &ftm, &ftn) != 2
+                || ftm != t.tm || ftn != t.tn) continue;
+        }
+        const int64_t blocks = ((m + 8 * t.tm - 1) / (8 * t.tm))
+                             * ((spatial + 32 * t.tn - 1) / (32 * t.tn)) * batches;
+        const int64_t cost = ((blocks + kConvWave - 1) / kConvWave) * k * t.cost;
+        if (best < 0 || cost < best) { best = cost; tm = t.tm; tn = t.tn; }
+    }
+    return best >= 0;
+}
 } // namespace
 
 void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
@@ -768,10 +814,34 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         conv_gemm_epilogue(bias, *o, y);
         return;
     }
-    void* p = bridge::get_pipeline(spirv::conv, spirv::conv_bytes, 0, 0, 4);
-    require(p, "conv pipeline");
     ConvPc pc = conv_pc(x, w, y, *o);
     pc.has_bias = bias ? 1 : 0;
+    // 空间卷积(每组输入通道 >1): implicit GEMM; 1×1 已由上方 GEMM 路径接手,
+    // 深度卷积 K 只有抽头数, 无复用可言 —— 留在朴素核
+    int tm = 0, tn = 0;
+    const int64_t taps = w.size(2) * w.size(3);
+    if (taps > 1 && taps <= kConvTileTaps && x.size(1) > o->groups && y.numel()
+        && x.is_contiguous() && w.is_contiguous()
+        && (!bias || bias->is_contiguous())
+        && conv_tile_select(w.size(0) / o->groups, y.size(2) * y.size(3),
+                            x.size(1) / o->groups * taps, taps, x.size(0) * o->groups,
+                            tm, tn)) {
+        // 特化常量 0: TM | (抽头数 << 4) —— 抽头数 ≤16 的核按真实抽头数精确展开
+        const unsigned spec = unsigned(tm)
+                            + (taps <= kConvTileTbk ? unsigned(taps) << 4 : 0u);
+        void* p = bridge::get_pipeline(spirv::conv_tile, spirv::conv_tile_bytes,
+                                       spec, unsigned(tn), 4);
+        require(p, "conv tile pipeline");
+        const VBuf bufs[4] = {vhandle(x), vhandle(w),
+                              bias ? vhandle(*bias) : vhandle(x), vhandle(y)};
+        bridge::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),
+                              (unsigned)((y.size(2) * y.size(3) + 32 * tn - 1) / (32 * tn)),
+                              (unsigned)((w.size(0) / o->groups + 8 * tm - 1) / (8 * tm)),
+                              (unsigned)(o->groups * x.size(0)));
+        return;
+    }
+    void* p = bridge::get_pipeline(spirv::conv, spirv::conv_bytes, 0, 0, 4);
+    require(p, "conv pipeline");
     const VBuf bufs[4] = {vhandle(x), vhandle(w),
                           bias ? vhandle(*bias) : vhandle(x), vhandle(y)};
     bridge::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),

@@ -33,6 +33,7 @@ void   copy_device_to_device(void* dst, const void* src, size_t bytes);
 // 带字节偏移的 d2d(VkBufferCopy 区偏移, 无对齐限制; 视图 reshape 用)
 void   copy_device_to_device_off(void* dst, uint64_t doff, const void* src,
                                  uint64_t soff, size_t bytes);
+size_t shared_memory_bytes();                        // 每工作组共享内存上限
 
 // ---- 算子内核(kernels[Vulkan] 槽位; 着色器见 shaders/) ----
 void unary_cuda_style_elementwise(KernelContext&, Span<const Tensor*> in,

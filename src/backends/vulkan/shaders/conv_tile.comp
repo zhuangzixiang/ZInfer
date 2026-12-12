@@ -1,0 +1,249 @@
+#version 450
+// conv2d 前向 = implicit GEMM: M = 每组输出通道 og, N = 空间位置 ho*wo,
+// K = 每组输入通道 cg × 抽头 kh*kw。不做全局 im2col: 每个 K 步取一个输入
+// 通道的抽头, 经共享内存喂给寄存器块乘加; 累加次序与 conv.comp 朴素核相同
+// (通道外层, 抽头内层), 空间/图像越界处补 0。
+//
+// 线程块 32×8(一行线程 = 一个 warp): 工作组算 (8·TM) 通道 × (32·TN) 位置的
+// 输出块, 每线程持 TM×TN 寄存器累加块。TM/TN/抽头数为特化常量, host 按形状选:
+//   constant 0 = TM | (抽头数 << 4): 抽头数 ≤16 的核按真实抽头数精确展开
+//                (单段), 0 = 通用分段路径(抽头 ≤ TAPS_MAX 任意);
+//   constant 1 = TN。
+//
+// 流水: 第 i 步的数据先装进一组寄存器(不碰共享内存, 因此 barrier 不必等它
+// 返回), 下一步再写入双缓冲共享块。DEPTH 组寄存器显式轮转(主循环手写展开,
+// 每组下标都是编译期常量), 不依赖驱动展开循环。
+// 稳态循环不含任何分支: 驱动 JIT 不做带副作用的 if-转换, 条件存储/装载会编成
+// 带收敛栅的分支, 故越界一律用"钳制下标 + 权重置 0 / 写废弃行"处理:
+//   · 装载步号 ≥ steps: 钳制到末步重读, 权重置 0 → 多算的步不贡献累加;
+//   · 装载槽越界(e ≥ 元素总数): 读后置 0, 存进共享块的废弃行(末行)。
+// 各段写成宏内联进 main 而不是函数: GLSL 的聚合参数(寄存器组/累加块)在调用点
+// 会整体拷进拷出, 这里要求它们始终留在寄存器里。
+// 尾部: 偏置(binding 2) + 激活(act: 0 无 / 1 relu / 2 silu) 直接写出。
+// batch/步幅/填充/膨胀/分组均任意。
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(constant_id = 0) const int TM_TAPS = 4;
+layout(constant_id = 1) const int TN = 4;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Wt { float wt[]; };
+layout(binding = 2) readonly buffer Bs { float bs[]; };    // 偏置 [O](has_bias=0 时不读)
+layout(binding = 3) buffer Y { float y[]; };               // NCHW 输出
+
+layout(push_constant) uniform Pc {
+    int n, c, h, w, o, kh, kw, ho, wo;
+    int sh, sw, ph, pw, dh, dwd, g;
+    int act, has_bias;
+} pc;
+
+const int TM = TM_TAPS & 15;
+const int TAPS_C = TM_TAPS >> 4;               // 编译期抽头数(0 = 通用路径)
+const int TAPS_MAX = 128;                      // 通用路径的抽头数上限
+const int TBK = TAPS_C > 0 ? TAPS_C : 16;      // 每 K 步的抽头数
+const int BM = 8 * TM;                         // 输出块: 通道数
+const int BN = 32 * TN;                        // 输出块: 空间位置数
+const int NAS = (BM * TBK + 255) / 256;        // 每线程每步的权重槽数
+const int NSLOT = (BN * TBK + 255) / 256;      // 每线程每步的输入槽数
+const int SLOTS = NAS + NSLOT;
+const int DEPTH = SLOTS <= 4 ? 8 : SLOTS <= 8 ? 4 : 2;   // 预取深度(寄存器组数)
+
+// vec4 数组: 计算时 16B 向量读, 装载时按下标标量写; 多出的末行是废弃行
+shared vec4 sAv[2][TBK + 1][BM / 4];           // 权重块 [抽头][通道]
+shared vec4 sBv[2][TBK + 1][BN / 4];           // 输入块 [抽头][位置]
+shared int sTapR[TAPS_MAX];                    // 通用路径: 抽头 → 输入行偏移 ki*dh
+shared int sTapC[TAPS_MAX];                    // 通用路径: 抽头 → 输入列偏移 kj*dwd
+
+// sB 的 16B 组交换: 32 个 lane 按 TN/4 的步长读组, 把组序号高位异或进低 3 位,
+// 使 TN ≤ 32 时每条 LDS.128 的 8 个相位各落在 8 个不同的 bank 组。
+int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
+
+// 把第 LI 步装进寄存器组 RL。权重按预算行偏移取; 输入单段核按预算像素偏移取
+// (无效槽读后置 0), 通用路径查共享抽头表取(越界补 0)。
+#define ZNN_LOAD(LI, RL)                                                       \
+    {                                                                          \
+        const int li = min(LI, steps - 1);    /* 越界步: 重读末步的输入 */     \
+        const int ch = li / perCh, t0 = (li - ch * perCh) * TBK;               \
+        const int tc = min(TBK, taps - t0);          /* 本步的抽头数(末段可不足) */ \
+        const int xb = plane + ch * pc.h * pc.w;                                \
+        const int wb = wb0 + ch * taps + t0;                                   \
+        for (int k = 0; k < NAS; ++k)                                          \
+            RL[k] = (LI) < steps ? wt[wb + arow[k]] : 0.0; /* 越界步权重置 0 */ \
+        for (int k = 0; k < NSLOT; ++k) {                                      \
+            const int e = tr + k * step;                                       \
+            float v = 0.0;                                                     \
+            if (TAPS_C > 0) {                                                  \
+                const float r = x[xb + xoff[k]];  /* 偏移已钳制, 恒在界内 */   \
+                v = xval[k] ? r : 0.0;            /* 无效槽(含 e ≥ TBK)置 0 */  \
+            } else if (e < tc) {                 /* 通用路径: 末段可不足 */    \
+                const int tap = t0 + e;                                        \
+                const int ih = base_row + sTapR[tap];                          \
+                const int iw = base_col + sTapC[tap];                          \
+                v = ih >= 0 && ih < pc.h && iw >= 0 && iw < pc.w               \
+                    ? x[xb + ih * pc.w + iw] : 0.0;                            \
+            }                                                                  \
+            RL[NAS + k] = v;                                                   \
+        }                                                                      \
+    }
+
+// 把寄存器组 RS(上一步装入)写入共享块 SB: 权重槽 → (抽头, 通道), 输入槽 →
+// (抽头, 位置)。越界槽(本线程分不到元素)写进末尾的废弃行, 免分支。
+#define ZNN_STORE(RS, SB)                                                      \
+    {                                                                          \
+        for (int k = 0; k < NAS; ++k) {                                        \
+            const int e = min(tid + k * 256, BM * TBK), oc = e % BM;           \
+            sAv[SB][e / BM][oc >> 2][oc & 3] = RS[k];                          \
+        }                                                                      \
+        for (int k = 0; k < NSLOT; ++k)                                        \
+            sBv[SB][min(tr + k * step, TBK)][g4][g4c] = RS[NAS + k];           \
+    }
+
+// 累加第 Q 步: 读共享块 CB 的各抽头, 每线程取 TM 个通道 × TN 个位置做外积累加
+#define ZNN_MAC(Q, CB)                                                         \
+    {                                                                          \
+        const int ch = (Q) / perCh, t0 = ((Q) - ch * perCh) * TBK;             \
+        const int tc = min(TBK, taps - t0);                                    \
+        const int row4 = TM / 4 * lr, col4 = TN / 4 * lc;                      \
+        for (int t = 0; t < TBK; ++t) {                                        \
+            if (TAPS_C == 0 && t >= tc) break;                                 \
+            float a[TM], b[TN];                                                \
+            if (TM % 4 == 0) {                                                 \
+                for (int u = 0; u < TM / 4; ++u) {                             \
+                    const vec4 v = sAv[CB][t][row4 + u];                       \
+                    a[4 * u] = v.x; a[4 * u + 1] = v.y;                        \
+                    a[4 * u + 2] = v.z; a[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                for (int u = 0; u < TM; ++u)                                   \
+                    a[u] = sAv[CB][t][(TM * lr + u) >> 2][(TM * lr + u) & 3];  \
+            }                                                                  \
+            if (TN % 4 == 0) {                                                 \
+                for (int u = 0; u < TN / 4; ++u) {                             \
+                    const vec4 v = sBv[CB][t][swz4(col4 + u)];                 \
+                    b[4 * u] = v.x; b[4 * u + 1] = v.y;                        \
+                    b[4 * u + 2] = v.z; b[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                for (int u = 0; u < TN; ++u)                                   \
+                    b[u] = sBv[CB][t][(TN * lc + u) >> 2][(TN * lc + u) & 3];  \
+            }                                                                  \
+            for (int u = 0; u < TM; ++u)                                       \
+                for (int v = 0; v < TN; ++v) acc[u][v] += a[u] * b[v];         \
+        }                                                                      \
+    }
+
+// 流水的一步: 共享块 CB 里是第 Q 步的数据(上一轮写入, 已过 barrier)。
+// 累加第 Q 步 → 把寄存器组 RS(上轮装入的第 Q+1 步)写入另一共享块 → 把第 LI 步
+// 装进寄存器组 RL(其旧内容已存走) → barrier。RS 与 RL 须是不同的寄存器组。
+// 末步之后 RS 存的是不会再读的步骤、LI ≥ steps 装的是零权重, 都无需守卫。
+#define ZNN_STEP(Q, CB, RS, LI, RL)                                            \
+    {                                                                          \
+        ZNN_MAC(Q, CB)                                                         \
+        ZNN_STORE(RS, 1 - (CB))                                                \
+        ZNN_LOAD(LI, RL)                                                       \
+        barrier();                                                             \
+    }
+
+void main() {
+    const int cg = pc.c / pc.g, og = pc.o / pc.g, taps = pc.kh * pc.kw;
+    const int spatial = pc.ho * pc.wo;
+    const int tid = int(gl_LocalInvocationIndex);
+    const int lr = int(gl_LocalInvocationID.y), lc = int(gl_LocalInvocationID.x);
+    const int bn = int(gl_WorkGroupID.z) / pc.g;
+    const int grp = int(gl_WorkGroupID.z) % pc.g;
+    const int oc0 = int(gl_WorkGroupID.y) * BM, pos0 = int(gl_WorkGroupID.x) * BN;
+    const int pj = tid % BN;                   // 本线程装载的块内位置
+    const int tr = tid / BN, step = 256 / BN;  // → 轮转到的抽头槽位
+
+    if (TAPS_C == 0 && tid < taps) {
+        sTapR[tid] = (tid / pc.kw) * pc.dh;
+        sTapC[tid] = (tid % pc.kw) * pc.dwd;
+    }
+    const bool pos_ok = pos0 + pj < spatial;
+    int base_row = 0, base_col = 0;            // 输入窗口左上角(可为负)
+    if (pos_ok) {
+        const int ho = (pos0 + pj) / pc.wo, wo = (pos0 + pj) - ho * pc.wo;
+        base_row = ho * pc.sh - pc.ph;
+        base_col = wo * pc.sw - pc.pw;
+    }
+    const int perCh = TAPS_C > 0 ? 1 : (taps + 15) / 16;   // 每个输入通道的 K 步数
+    const int steps = cg * perCh;                          // K 步总数
+    const int plane = (bn * pc.c + grp * cg) * pc.h * pc.w; // 输入: 本 batch 本组首通道
+    const int wb0 = grp * og * (cg * taps);                // 权重: 本组首输出通道
+    const int g4 = swz4(pj >> 2), g4c = pj & 3;            // 本线程位置的 16B 组/分量
+    // 权重槽(线程序号 → 抽头主序 → 共享写无 bank 冲突): 行偏移钳制在组内, 免分支
+    int arow[NAS];
+    for (int k = 0; k < NAS; ++k) {
+        const int e = tid + k * 256;
+        int row = oc0 + e % BM;
+        row = row < og ? row : og - 1;
+        arow[k] = e < BM * TBK ? row * (cg * taps) + e / BM : 0;
+    }
+    // 单段核: 各输入槽的偏移/有效性循环外一次算好(偏移钳制在图像内, 读后置 0)
+    int xoff[NSLOT];
+    bool xval[NSLOT];
+    for (int k = 0; k < NSLOT; ++k) {
+        const int e = tr + k * step;
+        const int ih = base_row + (e / pc.kw) * pc.dh;
+        const int iw = base_col + (e % pc.kw) * pc.dwd;
+        xval[k] = e < TBK && pos_ok && ih >= 0 && ih < pc.h && iw >= 0 && iw < pc.w;
+        xoff[k] = (ih < 0 ? 0 : (ih >= pc.h ? pc.h - 1 : ih)) * pc.w
+                + (iw < 0 ? 0 : (iw >= pc.w ? pc.w - 1 : iw));
+    }
+    barrier();                       // 抽头表对全组可见后才可装载
+
+    float acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
+
+    // 序言: 前 DEPTH 步只装进各组寄存器, 第 0 步写入共享块 0
+    float r0[SLOTS], r1[SLOTS], r2[SLOTS], r3[SLOTS];
+    float r4[SLOTS], r5[SLOTS], r6[SLOTS], r7[SLOTS];
+    if (DEPTH > 0) ZNN_LOAD(0, r0)
+    if (DEPTH > 1) ZNN_LOAD(1, r1)
+    if (DEPTH > 2) ZNN_LOAD(2, r2)
+    if (DEPTH > 3) ZNN_LOAD(3, r3)
+    if (DEPTH > 4) ZNN_LOAD(4, r4)
+    if (DEPTH > 5) ZNN_LOAD(5, r5)
+    if (DEPTH > 6) ZNN_LOAD(6, r6)
+    if (DEPTH > 7) ZNN_LOAD(7, r7)
+    ZNN_STORE(r0, 0)
+    barrier();
+
+    // 主循环按 DEPTH 步手写展开。进第 s 步时: 共享块 s&1 放着第 s 步, 寄存器组
+    // r[(s+1)%DEPTH] 放着第 s+1 步, r[s%DEPTH] 已空; 于是本步
+    //   累加 s → 把 r[(s+1)%DEPTH] 写入另一块 → 把第 s+DEPTH 步装进 r[s%DEPTH]。
+    for (int q = 0; q < steps; q += DEPTH) {
+        ZNN_STEP(q, q & 1, r1, q + DEPTH, r0)
+        if (DEPTH == 2) {
+            ZNN_STEP(q + 1, (q + 1) & 1, r0, q + DEPTH + 1, r1)
+        } else if (DEPTH == 4) {
+            ZNN_STEP(q + 1, (q + 1) & 1, r2, q + DEPTH + 1, r1)
+            ZNN_STEP(q + 2, (q + 2) & 1, r3, q + DEPTH + 2, r2)
+            ZNN_STEP(q + 3, (q + 3) & 1, r0, q + DEPTH + 3, r3)
+        } else {
+            ZNN_STEP(q + 1, (q + 1) & 1, r2, q + DEPTH + 1, r1)
+            ZNN_STEP(q + 2, (q + 2) & 1, r3, q + DEPTH + 2, r2)
+            ZNN_STEP(q + 3, (q + 3) & 1, r4, q + DEPTH + 3, r3)
+            ZNN_STEP(q + 4, (q + 4) & 1, r5, q + DEPTH + 4, r4)
+            ZNN_STEP(q + 5, (q + 5) & 1, r6, q + DEPTH + 5, r5)
+            ZNN_STEP(q + 6, (q + 6) & 1, r7, q + DEPTH + 6, r6)
+            ZNN_STEP(q + 7, (q + 7) & 1, r0, q + DEPTH + 7, r7)
+        }
+    }
+
+    const int orow = grp * og + oc0 + TM * lr;    // 本线程首个输出通道(全局)
+    for (int i = 0; i < TM; ++i) {
+        const int oc = orow + i;
+        for (int j = 0; j < TN; ++j) {
+            const int p = pos0 + TN * lc + j;
+            if (oc < (grp + 1) * og && p < spatial) {
+                float v = acc[i][j];
+                if (pc.has_bias != 0) v += bs[oc];
+                y[(bn * pc.o + oc) * spatial + p] =
+                    pc.act == 1 ? max(v, 0.0)
+                               : pc.act == 2 ? v / (1.0 + exp(-v)) : v;
+            }
+        }
+    }
+}

@@ -259,6 +259,20 @@ ZTK_CASE(convolution_hybrid_boundaries, false) {
     }
 }
 
+ZTK_CASE(convolution_large_kernel, false) {
+    // 抽头数 > 16 的核走分步求和(末步可不足): 非方形核、不对称填充、分组;
+    // 13×13(169 抽头)超出分块核上限, 落在朴素核
+    struct K { int h, w; };
+    for(K k : {K{5,5}, K{7,7}, K{1,17}, K{7,3}, K{13,13}}) for(int groups : {1,3}) {
+        auto x=Tensor::randn({2,6,23,29},931);
+        auto w=Tensor::randn({9,6/groups,k.h,k.w},932);
+        Conv2dOptions o;o.groups=groups;o.pad={1,2};o.stride={2,1};
+        auto expected=Tensor::conv2d(x,w,o);
+        auto actual=back(Tensor::conv2d(on(ztk_dev,x),on(ztk_dev,w),o));
+        check(max_diff(expected,actual)<4e-4f,"large-kernel convolution: chunked taps / non-square kernel / asymmetric pad");
+    }
+}
+
 ZTK_CASE(fused_norm_axes, false) {
     struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
     Runtime::set_grad_enabled(false);
