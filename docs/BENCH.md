@@ -601,18 +601,18 @@ silu/relu → 激活码写入 integers[7], 删除激活节点(yolo 163→106, un
 unifp 的 conv 后是通道维 LN 链, 折成 layernorm_silu, 无可折对象)。
 删除 Metal 专属 ConvFusedOptions 桥(架构债, [12-03] 遗留)。
 
-附带修复(存量): `ConvPlan::run` 参数表原固定槽位把空 BIAS 实参递给无偏置
-primitive(scratch 且无 bias 组合), oneDNN 内部堆破坏偶发 0xC0000374; 改为
-按需拼装。
+`ConvPlan::run` 参数表按需拼装: 固定槽位时 scratch 且无 bias 的组合会向
+执行器递入空句柄的 BIAS 项(现只在 has_bias 时追加)。
 
-交错双二进制 A/B(HEAD DLL vs S5 DLL, 各 5 轮取中位; **每帧末尾强制设备
-排空 —— 与 InferSession 端到端同口径**, 旧臂数值与历史官方表逐项对齐):
+交错双二进制 A/B(S5 前 DLL vs S5 DLL, 各 5 轮取中位; **每帧末尾强制设备
+排空 —— 与 InferSession 端到端同口径**, 旧臂数值与历史官方表逐项对齐)。
+两轮有效测量: 轮 A=S5 后首测, 轮 B=全量重编 DLL 复测(见 [S5.1]):
 
 | 模型 | cpu | vulkan | cuda |
 |---|---|---|---|
-| yolov8n@128 | 4.98→2.50 (**1.99×**) | 4.80→4.16 (**1.15×**) | 2.33→1.73 (**1.35×**) |
-| unet@128 | 7.85→5.14 (**1.53×**) | 6.79→6.15 (**1.10×**) | 1.23→1.04 (**1.18×**) |
-| unifp@640 | 93.3→78.8 (**1.18×**) | 22.1→23.7 (min 1.00, 带内持平) | 6.83→6.81 (持平) |
+| yolov8n@128 | 5.0→2.5 / 5.3→2.9 (**1.84–1.99×**) | 4.8→4.2 (**1.15–1.17×**) | 2.3→1.7 (**1.35–1.36×**) |
+| unet@128 | 7.9→5.1 / 8.2→5.4 (**1.52–1.53×**) | 6.4–6.8→6.0–6.2 (**1.06–1.10×**) | 1.23→1.04–1.08 (**1.15–1.18×**) |
+| unifp@640 | 93–105→79–95 (**1.11–1.18×**) | 21.5–22.1→21.2–23.7 (min 1.00, 带内持平) | 6.8→6.8 (持平) |
 
 (初版本表 VK 列绝对值虚高 ~3-10×: 探针逐节点释放设备缓冲触发隐式同步
 且延迟派发未排空; 修正协议后作废, 以本表为准。)
@@ -620,12 +620,37 @@ primitive(scratch 且无 bias 组合), oneDNN 内部堆破坏偶发 0xC0000374; 
 unifp 收益全部来自偏置融合(86 conv 全部 3 输入, 旧探针每 conv 多一次
 广播 add); 激活折叠为零。err: yolo/unet/unifp × cpu/vk/cuda 全部
 1e-5 量级(6.2e-6~4.1e-5), 与基线带一致。
-ztestkit: CPU 静态版 6/6 轮 ALL GREEN(596 检查, 含新
-conv_activation_epilogue 算子级用例)。
+ztestkit 终态(见 [S5.1] 修复后): CPU 静态版 6/6 轮 ALL GREEN(608 检查);
+DLL 版 CPU+CUDA+VK 全设备 3/3 轮 ALL GREEN(1772 检查)。
 
-**存量缺陷告示(非本次引入)**: a1ea16c(HEAD) 干净 worktree 构建即可复现
-Layer create/forward/destroy 循环的堆破坏(gdb: "Heap block ... past
-requested size of 108", fast-fail 0xC0000374, 位置随布局漂移)。DLL 版
-ztestkit 全设备套件在新用例 convolution_fused_epilogue 处 ~4/4 触发。
-受害者块非 CRT 分配(AllocHook 零命中), 疑似 dnnl/pool 侧 108B 块被越界
-写 ~172B; 本沙箱无 pageheap/管理员权限, 待 WinDbg+PageHeap 专项排查。
+## [S5.1] S5 同日回归修复与勘误(2026-12-12)
+
+**(1) 训练上下文双重激活(S5 引入, 已修)**: 三输入重载的 grad 分支先调了
+带激活的 2 输入重载, 再加偏置、再激活 → `silu(silu(conv)+b)`(实测与
+`conv+bias+act` 相差 0.82~0.98, 梯度同样错)。影响面: `Conv2dLayer::forward_silu`
+及带激活的三输入调用的训练态; 推理路径与 modelkit 训练图不受影响(训练图
+不带 integers[7], 激活码恒为 None)。原用例没抓到, 因为梯度对拍是空校验:
+`on(dev,x)` 的句柄拷贝共享同一个 `.grad()`, 比的是自己; 且零偏置下
+"先偏置后激活"的次序无从区分。现改为叶子各自 clone + 非零偏置 + 训练态
+输出对拍, 算子级用例补 x/w/b 梯度。变异验证: 把 bug 放回去, 新用例在
+CPU/CUDA/VK 各报 10 项(共 30 FAIL); 修复后全绿。
+
+**(2) 撤回"存量堆破坏缺陷"结论 —— 实为 build-dll 增量构建链接了陈旧目标
+文件**。上一版此处写的"a1ea16c 干净构建即可复现 / ConvPlan 空偏置项致
+oneDNN 堆破坏"两条均作废, 事实是:
+- 本机代码页 936 下 `cl /showIncludes` 输出 **GBK** 字节, CMake 写进
+  rules.ninja 的前缀是 **UTF-8**, ninja 按字节比对永不命中 ——
+  `ninja -t deps` 显示全部目标文件 `#deps 0`。该构建树自建立起就感知不到
+  头文件变化。
+- Conv2dOptions 增 8 字节后, 71 个目标文件里 58 个仍是 12-08 的旧布局:
+  `layer_factory.cpp.obj` 按旧尺寸分配, `conv2d.cpp.obj` 按新尺寸构造,
+  恰溢出 8 字节(gdb 现场: 越界处是 pad/stride/dilation 内容 + 1 字节)。
+- 链接关系明确后的对照(各 10 次): 旧头+旧 DLL 10/10 绿; S5 头+缝合 DLL
+  10/10 崩; S5 真静态 10/10 绿; **S5 头+全量重编 DLL 10/10 绿**。此前
+  "HEAD 可复现"的对照混入了头文件与 DLL 错配(所谓"静态"工具实际链的是
+  当前目录的 DLL 导入库), 不成立。
+- `tools/zbuild_dll.bat` 加护栏: 头文件比上次构建新即先 clean(robocopy
+  `/L /XO`, 退出码与区域设置无关), 构建成功后同步镜像。仅 .cpp 变更时仍
+  是增量构建。
+- 复盘: [S5] 轮 A 的 A/B 数据出自缝合 DLL, 但图推理路径当时已逐模型逐
+  后端对拍(err 1e-5 带), 且轮 B 全量重编后复测一致, 数据有效。
