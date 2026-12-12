@@ -383,9 +383,8 @@ struct ConvPlan {
             ++weight_reorders;
             weights_ready=true;
         }
-        // 参数表按需拼装: 无 bias 的 primitive 不可收到空 BIAS 实参
-        // (此前固定槽位让 scratch&&!has_bias 组合把 null bias 递入执行器,
-        //  oneDNN 内部堆破坏, 偶发 0xC0000374)
+        // 参数表按需拼装: 无 bias 的 primitive 不递 BIAS 实参
+        // (固定槽位时 scratch&&!has_bias 组合会递入空句柄的 BIAS 项)
         dnnl_exec_arg_t args[5];
         int nargs=0;
         args[nargs++]={DNNL_ARG_SRC,direct_x ? xe.p : xm.p};

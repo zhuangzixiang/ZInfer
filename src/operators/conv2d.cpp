@@ -192,7 +192,10 @@ Tensor Tensor::conv2d(const Tensor& x, const Tensor& w, const Tensor& b,
         return OpDispatcher::instance().run(&g_conv2d_operator,
                                             Span<const Tensor*>(ins, 3), &options);
     }
-    Tensor y = Tensor::conv2d(x, w, options);
+    // 先裸卷积: 激活必须在加偏置之后且只做一次(2 输入重载在训练态自带激活)
+    Conv2dOptions plain = options;
+    plain.activation = ConvActivation::None;
+    Tensor y = Tensor::conv2d(x, w, plain);
     y = Tensor::add(y, b.reshape({1, w.size(0), 1, 1}));
     switch (options.activation) {
     case ConvActivation::Relu: return Activator::relu(y);

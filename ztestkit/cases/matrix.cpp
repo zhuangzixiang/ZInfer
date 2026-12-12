@@ -115,6 +115,10 @@ ZTK_CASE(convolution_fused_epilogue, false) {
     for(int channels:{8,17,64})for(bool bias:{false,true}) {
         LayerParam p;p.in=6;p.out=channels;p.kernel={3,3};p.bias=bias;p.conv.pad={1,1};
         std::unique_ptr<Layer,decltype(&Layer::destroy)> layer(Layer::create(LayerType::Conv2d,p),Layer::destroy);
+        if(bias) {   // 非零偏置: "先偏置后激活"的次序才可判(零偏置下无从区分)
+            float* bp=layer->params()[1].data<float>();
+            for(int c=0;c<channels;++c)bp[c]=0.3f*float(c)-1.f;
+        }
         auto x=Tensor::randn({2,6,9,35},1920);
         Runtime::set_grad_enabled(true);
         auto expected=Activator::silu(layer->forward(x)).detach();
@@ -124,11 +128,14 @@ ZTK_CASE(convolution_fused_epilogue, false) {
         layer->prepare_inference(true);
         check(max_diff(back(layer->forward_silu(on(ztk_dev,x))),expected)<3e-5,"prepared fused epilogue parity");
         layer->train(true);Runtime::set_grad_enabled(true);
-        auto a=on(ztk_dev,x);a.requires_grad(true);
-        auto b=on(ztk_dev,x);b.requires_grad(true);
+        // 叶子须各自独立存储: 句柄拷贝共享同一个 .grad(), 那样的梯度对拍比的是自己
+        auto a=on(ztk_dev,x).clone();a.requires_grad(true);
+        auto b=on(ztk_dev,x).clone();b.requires_grad(true);
         auto ya=layer->forward_silu(a),yb=Activator::silu(layer->forward(b));
-        while(ya.dim_count()){ya=Tensor::sum(ya,0);yb=Tensor::sum(yb,0);}
-        ya.backward();yb.backward();
+        check(max_diff(back(ya),back(yb))<3e-5,"training-mode fused entry output parity");
+        auto sa=ya,sb=yb;
+        while(sa.dim_count()){sa=Tensor::sum(sa,0);sb=Tensor::sum(sb,0);}
+        sa.backward();sb.backward();
         check(max_diff(back(a.grad()),back(b.grad()))<3e-5,"fused entry restores training graph gradients");
     }
 }
@@ -139,11 +146,11 @@ ZTK_CASE(conv_activation_epilogue, false) {
     struct Restore {bool old=Runtime::grad_enabled();~Restore(){Runtime::set_grad_enabled(old);}} restore;
     Runtime::set_grad_enabled(false);
     Conv2dOptions o;o.pad={1,1};
+    Conv2dOptions plain;plain.pad={1,1};   // 组合参考用的无激活选项
     for(int act:{0,1,2})for(bool named:{false,true}) {
         auto x=on(ztk_dev,Tensor::randn({2,6,9,35},1921));
         auto w=on(ztk_dev,Tensor::randn({17,6,3,3},1922));
         auto b4=on(ztk_dev,Tensor::randn({1,17,1,1},1923));
-        Conv2dOptions plain;plain.pad={1,1};
         Tensor ref=Tensor::conv2d(x,w,plain);
         ref=Tensor::add(ref,b4);
         if(act==1)ref=Activator::relu(ref);
@@ -159,6 +166,30 @@ ZTK_CASE(conv_activation_epilogue, false) {
         check(max_diff(back(y),back(ref))<3e-5,
               std::string("conv2d fused bias+act code=")+std::to_string(act)
               +(named?" named view":" temp view"));
+    }
+    // 训练上下文: 三输入重载退化为组合形式 —— 激活必须在偏置之后且只做一次,
+    // 输出与 x/w/b 梯度都要与组合参考一致(叶子各自 clone, 梯度对拍才有效)
+    Runtime::set_grad_enabled(true);
+    auto scale=[](const Tensor& t){float m=0;for(int64_t i=0;i<t.numel();++i)m=std::max(m,std::abs(t.data<float>()[i]));return m;};
+    auto close=[&](const Tensor& u,const Tensor& v){return max_diff(u,v)<=1e-4f*(1.f+std::max(scale(u),scale(v)));};
+    for(int act:{0,1,2}) {
+        auto x=on(ztk_dev,Tensor::randn({2,6,9,35},1931));
+        auto w=on(ztk_dev,Tensor::randn({17,6,3,3},1932));
+        auto b=on(ztk_dev,Tensor::randn({17},1933));
+        o.activation=ConvActivation(act);
+        Tensor xf=x.clone(),wf=w.clone(),bf=b.clone(),xr=x.clone(),wr=w.clone(),br=b.clone();
+        for(Tensor* t:{&xf,&wf,&bf,&xr,&wr,&br})t->requires_grad(true);
+        Tensor yf=Tensor::conv2d(xf,wf,bf,o);
+        Tensor yr=Tensor::add(Tensor::conv2d(xr,wr,plain),br.reshape({1,17,1,1}));
+        if(act==1)yr=Activator::relu(yr);
+        if(act==2)yr=Activator::silu(yr);
+        check(close(back(yf),back(yr)),std::string("training conv2d(x,w,b,act=")+std::to_string(act)+") output");
+        auto sf=yf,sr=yr;
+        while(sf.dim_count()){sf=Tensor::sum(sf,0);sr=Tensor::sum(sr,0);}
+        sf.backward();sr.backward();
+        bool ok=close(back(xf.grad()),back(xr.grad()))&&close(back(wf.grad()),back(wr.grad()))
+            &&close(back(bf.grad()),back(br.grad()));
+        check(ok,std::string("training conv2d(x,w,b,act=")+std::to_string(act)+") x/w/b gradients");
     }
 }
 
