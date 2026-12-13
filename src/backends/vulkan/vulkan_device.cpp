@@ -590,35 +590,98 @@ void* alloc(size_t bytes) {
 }
 
 void return_to_pool(void* p);               // 前置声明(定义在后; 池归还)
+void release(void* p);                      // 前置声明(定义在后; 已无命令引用后的释放)
 
 // ---- 延迟提交(批量派发): 算子只录制不等待, 真正的主机-设备边界才同步 ----
 // 动机: 此前每算子 begin+submit+waitIdle(~0.6-1ms 固定成本), 300 算子级
 // 模型在 VK 上被同步开销饿死(UniFP 实测 413ms vs CUDA 16.8ms)。
 // ZNN_VK_EAGER=1 恢复逐算子同步(对拍/调试)。
+//
+// 分段提交: 命令按"段"录制, 当前段录够就先提交, 主机接着录下一段 —— GPU 执行与
+// 主机录制并行(整帧录完才提交时两者串行: yolo@128 实测主机 0.87ms + GPU 1.00ms)。
+// 段长: 一帧的首段取 ZNN_VK_SEG_US 微秒(让 GPU 尽早开工), 之后每段翻倍到上限
+// 为止 —— 每个提交边界 GPU 侧实测约 11us 固定开销, 段切太碎不划算; 但段长超过
+// GPU 手里的积压时 GPU 会空等主机, 所以上限不宜过大(yolo@128 实测: 上限 100us
+// 1.28ms, 400us 1.53ms)。每段自带命令缓冲/描述符集/待释放缓冲。提交不带栅栏:
+// 段是否做完只按队列整体确认(同一队列按序执行, 空闲即全部做完) —— 帧末 flush
+// 与提交环绕回时各等一次。每个命令后都有存储屏障, 跨段依赖无需额外同步。
+// ZNN_VK_SEG_US=<首段长>[,<段长上限>](微秒; 只给首段长 = 段长固定);
+// =0 即帧末一次提交(同二进制对照用)。
 namespace {
-VkCommandBuffer g_cb = VK_NULL_HANDLE;
-bool g_dirty = false;                       // cb 中有未提交命令
-std::vector<VkDescriptorSet> g_pending_ds;  // 已录制派发的描述符集(执行完才可释放)
-std::vector<void*> g_quarantine;            // 录制期间释放的缓冲(执行完才可复用)
+constexpr int kSegments = 64;               // 提交环长度: 主机最多领先 GPU 这么多段
+struct Segment {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> ds;        // 本段录过的描述符集(执行完才可释放)
+    std::vector<void*> freed;               // 本段可能仍引用的已释放缓冲(执行完才回收)
+    uint64_t seq = 0;                       // 提交序号(取"最新的一段"用)
+    std::chrono::steady_clock::time_point opened{};
+    bool pending = false;                   // 已提交、尚未确认执行完
+};
+Segment g_seg[kSegments];
+int g_open = 0;                             // 正在录制(或下一个要录)的段
+int g_inflight = 0;                         // 已提交、尚未确认执行完的段数
+uint64_t g_seq = 0;
+bool g_dirty = false;                       // 当前段有未提交命令
 bool g_eager = false;                       // ZNN_VK_EAGER 模式
+int64_t g_seg_us = 25;                      // 一帧首段的段长(微秒)
+int64_t g_seg_cap_us = 100;                 // 段长上限(微秒)
+int64_t g_seg_limit = 25;                   // 当前段的段长上限(微秒)
 bool g_defer_ready = false;
 
 void defer_init() {
     if (!g_defer_ready) {
         g_defer_ready = true;
         g_eager = std::getenv("ZNN_VK_EAGER") != nullptr;
+        if (const char* us = std::getenv("ZNN_VK_SEG_US")) {
+            char* end = nullptr;
+            const long first = std::strtol(us, &end, 10);
+            if (first >= 0) {
+                g_seg_us = first;
+                g_seg_cap_us = first;       // 未指定上限: 段长固定
+            }
+            if (end && *end == ',') {
+                const long cap = std::strtol(end + 1, nullptr, 10);
+                if (cap > 0) g_seg_cap_us = cap;
+            }
+        }
     }
 }
 
-void drain_after_wait() {                   // 队列空闲后: 释放挂起集/隔离缓冲
-    VkState* v = st();
-    if (!g_pending_ds.empty()) {
-        vkFreeDescriptorSets(v->dev, v->dpool,
-                             (uint32_t)g_pending_ds.size(), g_pending_ds.data());
-        g_pending_ds.clear();
+void wait_all() {                           // 等队列里全部段执行完
+    if (g_inflight == 0) return;
+    vkQueueWaitIdle(st()->queue);           // 队列按序执行: 空闲即全部段做完
+    for (Segment& s : g_seg) s.pending = false;
+    g_inflight = 0;
+}
+
+void drain(Segment& s) {                    // 段执行完之后: 回收它持有的描述符集与缓冲
+    if (!s.ds.empty()) {
+        VkState* v = st();
+        vkFreeDescriptorSets(v->dev, v->dpool, (uint32_t)s.ds.size(), s.ds.data());
+        s.ds.clear();
     }
-    for (void* p : g_quarantine) return_to_pool(p);
-    g_quarantine.clear();
+    for (void* p : s.freed) release(p);
+    s.freed.clear();
+}
+
+void submit_open() {                        // 提交正在录制的那段(不等待)
+    VkState* v = st();
+    if (!g_dirty) return;
+    Segment& s = g_seg[g_open];
+    vkEndCommandBuffer(s.cb);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s.cb;
+    const VkResult rs = vkQueueSubmit(v->queue, 1, &si, VK_NULL_HANDLE);
+    if (rs != VK_SUCCESS) {                 // [诊断] 设备丢失/提交失败
+        std::fprintf(stderr, "[vk] submit st=%d\n", (int)rs);
+    }
+    s.pending = true;
+    s.seq = ++g_seq;
+    ++g_inflight;
+    g_dirty = false;
+    g_open = (g_open + 1) % kSegments;
 }
 } // namespace
 
@@ -638,42 +701,30 @@ static void storage_barrier(VkCommandBuffer cb) {
                          0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-// 首帧录制期所有释放都进隔离区, 缓冲无法回池 → 逐算子新建 vkAllocateMemory
-// (unifp@640 首帧 675 次 ≈ 200ms)。隔离数达 drain_n 时提前 flush(一次
-// submit+wait ~0.2ms)换取池复用; 排空次数由 drain_budget 限定(默认只在首帧
-// 起作用, 稳态不再触发, 因此稳态性能不变)。
-
-void flush() {                              // 主机-设备同步屏障
+void flush() {                              // 主机-设备同步屏障: 提交当前段, 等队列执行完
     defer_init();
-    VkState* v = st();
-    if (!g_dirty) return;
     struct Timing {
         std::ofstream log;uint64_t sequence=0;
-        Timing(){if(const char* p=std::getenv("ZNN_VK_TIMING_FILE")){log.open(p);log<<"flush,descriptors,submit_ms,wait_ms,cleanup_ms\n";}}
+        Timing(){if(const char* p=std::getenv("ZNN_VK_TIMING_FILE")){log.open(p);log<<"flush,descriptors,submit_ms,wait_ms,cleanup_ms,segments\n";}}
     };
     static Timing timing;
     const bool timed=timing.log.is_open();
     using Clock=std::chrono::steady_clock;
     auto stamp=[&](){return timed?Clock::now():Clock::time_point{};};
-    auto t0=stamp();const size_t descriptors=g_pending_ds.size();
-    vkEndCommandBuffer(g_cb);
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &g_cb;
-    const VkResult rs = vkQueueSubmit(v->queue, 1, &si, VK_NULL_HANDLE);
+    // 本帧(自上次 flush 起)的派发数与已提前提交的段数
+    size_t descriptors = 0;
+    for (const Segment& s : g_seg) descriptors += s.ds.size();
+    const int early = g_inflight;
+    if (!g_dirty && early == 0) return;
+    auto t0=stamp();
+    submit_open();
     auto t1=stamp();
-    const VkResult rw = vkQueueWaitIdle(v->queue);
+    wait_all();
     auto t2=stamp();
-    if (rs != VK_SUCCESS || rw != VK_SUCCESS) {   // [诊断] 设备丢失/提交失败
-        std::fprintf(stderr, "[vk] submit st=%d wait st=%d\n", (int)rs, (int)rw);
-    }
-    vkResetCommandBuffer(g_cb, 0);
-    g_dirty = false;
-
-    drain_after_wait();
+    for (Segment& s : g_seg) drain(s);
+    g_open = 0;                             // 整帧同步后回到第一格: 逐帧同步的负载复用同几个缓冲
     if(timed){auto t3=stamp();auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-        timing.log<<++timing.sequence<<','<<descriptors<<','<<ms(t0,t1)<<','<<ms(t1,t2)<<','<<ms(t2,t3)<<'\n';}
+        timing.log<<++timing.sequence<<','<<descriptors<<','<<ms(t0,t1)<<','<<ms(t1,t2)<<','<<ms(t2,t3)<<','<<early<<'\n';}
 }
 
 void return_to_pool(void* p) {             // 队列空闲前提下的池归还
@@ -691,30 +742,42 @@ void return_to_pool(void* p) {             // 队列空闲前提下的池归还
     bucket.push_back(p);
 }
 
-void free(void* p) {
+void release(void* p) {                     // 已无未执行完的命令引用 p: 回池或销毁
     VkState* v = st();
-    if (!p) return;
-    if (v->ok) {
-        VkBuf* b = static_cast<VkBuf*>(p);
-        if (g_dirty && b->cap <= (size_t)256 << 20) {
-            g_quarantine.push_back(p);      // 有未提交命令引用, 延迟归还
-            // 首帧录制期所有释放都进隔离区, 缓冲无法回池 → 逐算子新建。
-            // 隔离数达阈值就提前 flush(一次 submit+wait ~0.2ms), 换取池复用。
-            return;
-        }
-        if (b->cap <= (size_t)256 << 20) {  // 池内块归还复用; 超大块真销毁
-            return_to_pool(p);
-            return;
-        }
-        if (!b->slab) {
-            vkUnmapMemory(v->dev, b->mem);
-            vkFreeMemory(v->dev, b->mem, nullptr);
-        }
-        vkDestroyBuffer(v->dev, b->buf, nullptr);
-        delete b;
+    VkBuf* b = static_cast<VkBuf*>(p);
+    if (b->cap <= (size_t)256 << 20) {      // 池内块归还复用; 超大块真销毁
+        return_to_pool(p);
         return;
     }
-    delete static_cast<VkBuf*>(p);
+    if (!b->slab) {
+        vkUnmapMemory(v->dev, b->mem);
+        vkFreeMemory(v->dev, b->mem, nullptr);
+    }
+    vkDestroyBuffer(v->dev, b->buf, nullptr);
+    delete b;
+}
+
+void free(void* p) {
+    if (!p) return;
+    VkState* v = st();
+    if (!v->ok) {
+        delete static_cast<VkBuf*>(p);
+        return;
+    }
+    // 有未执行完的命令可能引用 p: 挂到最新的一段(正在录制的段; 没有则最近提交的
+    // 那段)。同一队列按提交顺序执行, 最新的一段做完, 引用 p 的段就都做完了。
+    Segment* latest = nullptr;
+    if (g_dirty) {
+        latest = &g_seg[g_open];
+    } else {
+        for (Segment& s : g_seg)
+            if (s.pending && (!latest || s.seq > latest->seq)) latest = &s;
+    }
+    if (latest) {
+        latest->freed.push_back(p);
+        return;
+    }
+    release(p);
 }
 
 namespace device { VkCommandBuffer begin_cmd(); }
@@ -774,22 +837,36 @@ std::mutex& mutex() { return st()->mu; }
 VkCommandBuffer begin_cmd() {
     defer_init();
     VkState* v = st();
+    if (g_dirty && g_seg_us > 0) {          // 当前段录够了: 先交出去, GPU 边执行主机边录
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - g_seg[g_open].opened).count();
+        if (us >= g_seg_limit) submit_open();
+    }
     if (!g_dirty) {
-        if (g_cb == VK_NULL_HANDLE) {
+        // 段长: 一帧的首段取短段(GPU 可能空转, 尽早开工); 之后翻倍到上限为止
+        const int64_t doubled = g_seg_limit * 2;
+        g_seg_limit = g_inflight == 0 ? g_seg_us : (doubled < g_seg_cap_us ? doubled : g_seg_cap_us);
+        if (g_seg[g_open].pending) {        // 提交环绕回: 这一格的段还在队列里
+            wait_all();
+            for (Segment& s : g_seg) drain(s);
+        }
+        Segment& s = g_seg[g_open];
+        if (s.cb == VK_NULL_HANDLE) {
             VkCommandBufferAllocateInfo ai{};
             ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
             ai.commandPool = v->pool;
             ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             ai.commandBufferCount = 1;
-            vkAllocateCommandBuffers(v->dev, &ai, &g_cb);
+            vkAllocateCommandBuffers(v->dev, &ai, &s.cb);
         }
-        vkResetCommandBuffer(g_cb, 0);
+        vkResetCommandBuffer(s.cb, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        vkBeginCommandBuffer(g_cb, &bi);
+        vkBeginCommandBuffer(s.cb, &bi);
+        g_dirty = true;
+        s.opened = std::chrono::steady_clock::now();
     }
-    g_dirty = true;
-    return g_cb;
+    return g_seg[g_open].cb;
 }
 
 // 兼容旧签名: eager 模式逐算子提交等待; 延迟模式仅标记(由 flush 收尾)
@@ -933,7 +1010,7 @@ bool dispatch_bufs(const Pipeline& p, const VkBuffer* bufs,
                    uint32_t gx, uint32_t gy, uint32_t gz) {
     VkState* v = st();
     // 延迟提交: 描述符集每派发新配(录制与执行间复用改绑是竞态);
-    // 池耗尽即 flush 释放挂起集后重试
+    // 池耗尽即 flush(等各段执行完并回收其描述符集)后重试
     VkDescriptorSetAllocateInfo dsi{};
     dsi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsi.descriptorPool = v->dpool;
@@ -947,7 +1024,6 @@ bool dispatch_bufs(const Pipeline& p, const VkBuffer* bufs,
             return false;
         }
     }
-    g_pending_ds.push_back(ds);
     VkDescriptorBufferInfo bi[8] = {};
     VkWriteDescriptorSet w[8] = {};   // pNext 未清零曾致驱动崩溃
     for (uint32_t i = 0; i < nbuf; ++i) {
@@ -961,7 +1037,8 @@ bool dispatch_bufs(const Pipeline& p, const VkBuffer* bufs,
         w[i].pBufferInfo = &bi[i];
     }
     vkUpdateDescriptorSets(v->dev, nbuf, w, 0, nullptr);
-    VkCommandBuffer cb = begin_cmd();
+    VkCommandBuffer cb = begin_cmd();       // 可能先把上一段交出去再开新段
+    g_seg[g_open].ds.push_back(ds);         // 描述符集归录制它的段: 段执行完才可释放
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1,
                             &ds, 0, nullptr);
