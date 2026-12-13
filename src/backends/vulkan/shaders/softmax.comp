@@ -1,5 +1,8 @@
 #version 450
-// softmax 沿末维(行主序连续行): 每线程一行, 数值稳定
+// softmax 沿末维(行主序连续行), 数值稳定。每行 T 个线程(特化常量, host 按行长选):
+// 同一行的线程占工作组里连续的 T 个线程号, 各管行内第 lane, lane+T, ... 个元素;
+// 行的最大值与指数和经共享内存树形归约。T=1 即每线程一行(行长很大时用, 串行累加)。
+//   constant 0 = T(须整除 256)
 layout(local_size_x = 256) in;
 
 layout(binding = 0) readonly buffer Xbuf { float x[]; };
@@ -10,20 +13,44 @@ layout(push_constant) uniform Pc {
     int L;          // 行长(末维尺寸)
 } pc;
 
+layout(constant_id = 0) const int T = 1;
+const int R = 256 / T;               // 每工作组处理的行数
+
+shared float sh[256];                // 各线程的行内部分量
+
 void main() {
-    const int r = int(gl_GlobalInvocationID.x);
-    if (r >= pc.rows) return;
-    const int base = r * pc.L;
+    const int tid = int(gl_LocalInvocationIndex.x);
+    const int lane = tid % T;                                   // 行内线程号
+    // 末组越界的行钳到末行(数据可读, 结果不写出): 同一行的线程同去同留, 不破坏 barrier
+    const int r = int(gl_WorkGroupID.x) * R + tid / T;          // 本线程的行
+    const int base = min(r, pc.rows - 1) * pc.L;
+
     float m = -3.4e38;
-    for (int j = 0; j < pc.L; ++j) {
+    for (int j = lane; j < pc.L; j += T) {
         const float v = x[base + j];
         if (v > m) m = v;
     }
+    // 行内归约: 行内线程号 < off 的线程并入右邻, off 每轮减半, 结果落在行首线程号上。
+    // 读完再放行: 快线程要改写 sh 时, 慢线程须已读到结果
+    sh[tid] = m;
+    barrier();
+    for (int off = T / 2; off > 0; off >>= 1) {
+        if (lane < off) sh[tid] = max(sh[tid], sh[tid + off]);
+        barrier();
+    }
+    m = sh[tid - lane];
+    barrier();
+
     float s = 0.0;
-    for (int j = 0; j < pc.L; ++j) {
-        s += exp(x[base + j] - m);
+    for (int j = lane; j < pc.L; j += T) s += exp(x[base + j] - m);
+    sh[tid] = s;
+    barrier();
+    for (int off = T / 2; off > 0; off >>= 1) {
+        if (lane < off) sh[tid] = sh[tid] + sh[tid + off];
+        barrier();
     }
-    for (int j = 0; j < pc.L; ++j) {
-        y[base + j] = exp(x[base + j] - m) / s;
-    }
+    s = sh[tid - lane];
+
+    for (int j = lane; j < pc.L; j += T)
+        if (r < pc.rows) y[base + j] = exp(x[base + j] - m) / s;
 }

@@ -353,12 +353,20 @@ void softmax_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     struct SO { int64_t dim; };
     const int64_t dim = static_cast<const SO*>(options)->dim;
     const int64_t d = dim < 0 ? dim + x.dim_count() : dim;
-    if (d == x.dim_count() - 1) {                 // 末维: 每线程一行
-        void* p = bridge::get_pipeline(spirv::softmax, spirv::softmax_bytes, 0, 0);
+    if (d == x.dim_count() - 1) {                 // 末维: 每行 T 个线程
+        // T 按行长选(独立计时器实测: 行长 × 行数扫描的最优档): 每线程管几个到三十几个
+        // 元素; 行长不超过 4 时每线程一行(一个工作组包 256 行, 工作组数最少)
+        const int64_t L = x.size(d);
+        unsigned t = L <= 4 ? 1u : L <= 128 ? 8u : L <= 1024 ? 32u : 256u;
+        // ZNN_VK_SOFTMAX_T=1|8|32|256 固定 T(同二进制对照用; 1 即每线程一行)
+        if (const char* f = std::getenv("ZNN_VK_SOFTMAX_T")) {
+            unsigned ft = 0;
+            if (std::sscanf(f, "%u", &ft) == 1 && ft > 0 && 256 % ft == 0) t = ft;
+        }
+        void* p = bridge::get_pipeline(spirv::softmax, spirv::softmax_bytes, t, 0);
         require(p, "softmax pipeline");
-        struct Pc { int32_t rows; int32_t L; } pc{(int32_t)(x.numel() / x.size(d)),
-                                                  (int32_t)x.size(d)};
-        const uint32_t groups = (uint32_t)((pc.rows + 255) / 256);
+        struct Pc { int32_t rows; int32_t L; } pc{(int32_t)(x.numel() / L), (int32_t)L};
+        const uint32_t groups = (uint32_t)((pc.rows + 256 / t - 1) / (256 / t));
         bridge::dispatch(p, vhandle(x), vhandle(x), vhandle(y), &pc, sizeof(pc),
                          groups, 1, 1);
         return;

@@ -1136,6 +1136,14 @@ ZTK_CASE(attention_op, false) {
 // ============ 回归: DLL 消费路径暴露的缺陷族(外部训练项目反馈, 本轮修复) ============
 
 // softmax 任意 dim: CUDA 此前无视 dim 恒取末维; Vulkan/Metal 此前直接抛错降级
+// 末维 softmax 每行 T 个线程的四档(行长 ≤4 / ≤128 / ≤1024 / 其余), 含末组不满的行数
+ZTK_CASE(softmax_row_threads, false) {
+    for(int l : {1, 4, 400, 1500}) for(int rows : {1, 37}) {
+        Tensor x = Tensor::randn({rows, l}, 74);
+        cmp("softmax rows x row length", Activator::softmax(x),
+            Activator::softmax(on(ztk_dev, x)), 1e-4f);
+    }
+}
 ZTK_CASE(softmax_any_dim, false) {
     Tensor x = Tensor::randn({3, 7, 5, 6}, 71);
     cmp("softmax dim=0 4D", Activator::softmax(x, 0),
