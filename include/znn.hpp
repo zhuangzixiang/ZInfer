@@ -66,12 +66,6 @@ public:
     // CPU 线程一口配置: 同时作用于 znn OMP 并行区 / Eigen GEMM / oneDNN 内部线程
     // (n<=0 忽略; 不调用则三者各自默认=硬件线程数)
     static void set_cpu_threads(int n);
-    // ---- CUDA 图(整网一次提交): begin → 执行一遍(记录) → end; 之后 replay ----
-    // 捕获期分配=图内存节点(地址跨重放稳定, 生命周期随图); 非 CUDA/已在捕获返回 false。
-    // 输入须走稳定地址(Tensor::copy_from 更新暂存), 输出保留捕获轮返回的句柄。
-    static bool cuda_graph_begin();
-    static bool cuda_graph_end();
-    static bool cuda_graph_replay();
     static void cuda_synchronize();             // 执行流同步(取结果前)
     static void set_grad_enabled(bool yes);     // false = 全局暂停建图(验证/推理段)
     static bool grad_enabled();

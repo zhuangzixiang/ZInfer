@@ -94,7 +94,7 @@ bool gemm_cuda(const float* A, int lda, const float* B, int ldb,
                float* C, int ldc, int M, int N, int K,
                bool b_transposed, Precision p) {
     if (!dynlib::available_cublas()) return false;
-    // cuBLAS 绑定统一执行流(一次性): 与内核/分配同流, 图捕获可整体记录
+    // cuBLAS 绑定统一执行流(一次性): 与内核/分配同流保序
     static const bool stream_bound = [] {
         if (dynlib::cublas_set_stream)
             dynlib::cublas_set_stream(dynlib::cublas_handle,

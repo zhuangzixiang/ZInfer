@@ -948,30 +948,6 @@ void Runtime::set_cpu_threads(int n) {
     Eigen::setNbThreads(n);
 }
 
-bool Runtime::cuda_graph_begin() {
-#if defined(ZNN_CUDA)
-    return ZNN_CUDA_K(graph_begin)();
-#else
-    return false;
-#endif
-}
-
-bool Runtime::cuda_graph_end() {
-#if defined(ZNN_CUDA)
-    return ZNN_CUDA_K(graph_end)();
-#else
-    return false;
-#endif
-}
-
-bool Runtime::cuda_graph_replay() {
-#if defined(ZNN_CUDA)
-    return ZNN_CUDA_K(graph_replay)();
-#else
-    return false;
-#endif
-}
-
 void Runtime::cuda_synchronize() {
 #if defined(ZNN_CUDA)
     ZNN_CUDA_K(stream_synchronize)();

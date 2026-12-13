@@ -432,6 +432,13 @@ znn: CUDA 后端全量迁到单一非阻塞执行流（50 个 launch 位/分配/
 推理会话侧的接入（暖机 2 轮后捕获、重放=暂存拷贝+整图提交、失败永久回落）
 属 ZModelKit，实测收益持平，见 `ZModelKit/docs/performance.md` §8 [S3]。
 
+**12-13 移除**：图捕获/重放三接口 `cuda_graph_begin/end/replay` 及其后端实现已删除。
+依据：会话执行体路径实测重放无收益（同 DLL 交错 9 轮，关/开 = yolo 1.75/1.71、unet
+1.03/1.02、unifp 6.61/6.61 ms），全工程只有 ModelKit `Inference` 一处使用，却带来"仅
+单输入、全局单图槽、捕获轮输出为垃圾、首跑多 38–43 ms"四条约束。本条里的统一执行流、
+`available()` 静态缓存、memset 流竞态修复仍然有效，保留；`cuda_synchronize` 与
+`Tensor::copy_from` 保留。移除后的 CUDA 对照见 [VK-5] 之后的一条。
+
 ## [S4] A4 打通（12-08）
 
 纯 ZModelKit 改动（推理会话进入即 `set_grad_enabled(false)`，激活 CPU 的
@@ -1031,3 +1038,30 @@ ms**(9.8 MB, 约 13 GB/s), 此前混在"GPU 等待"里; (2) **每个提交边界
 
 **下一步依据**: unifp 还剩回读拷贝 0.7–0.8 ms(约 13%); yolo 的主机录制 0.97 ms 已与 GPU
 1.02 ms 相当, 再快要降主机录制成本或内核时间。
+
+## [S3-R] 移除 CUDA 图捕获/重放三接口(2026-12-13)
+
+**内容**: 删除 `Runtime::cuda_graph_begin/end/replay`(znn.hpp 6 行、znn_internal.cpp 24 行、
+cuda_backend.hpp 10 行、cuda_device.cu 图相关 38 行, 合计 −81/+6); ModelKit `Inference` 的
+暖机/捕获/重放/回落逻辑同步删除(−77/+8), `ZMK_NO_CUDA_GRAPH` 作废。统一执行流、
+`available()` 静态缓存、`cuda_synchronize`、`Tensor::copy_from` 保留。
+
+**依据**: 三接口全工程只有 ModelKit `Inference` 一处调用; 图重放在 CUDA 上实测无收益,
+却带着"仅单输入、全局单图槽、捕获轮输出为垃圾"三条约束。同批修了重写该类时看到的
+一处隐患: `Inference::Run` 在输入校验抛异常时原先不还原全局梯度开关。
+
+**对照**(会话执行体路径, 三种配置交错; 改前两种 = 同一 DLL 同一程序, 仅开关不同;
+删后 = 新 DLL + 新程序):
+
+| 模型 | CUDA 图重放开 | CUDA 图重放关 | CUDA 删接口后 | VK 删前 | VK 删后 |
+|---|---:|---:|---:|---:|---:|
+| yolov8n@128 | 1.71 (1.62) | 1.73 (1.63) | **1.70 (1.58)** | 1.28 | 1.28 |
+| unet@128 | 1.04 (1.01) | 1.03 (1.01) | **1.04 (1.01)** | 1.71 | 1.72 |
+| unifp@640 | 6.62 (6.58) | 6.62 (6.59) | **6.62 (6.60)** | 5.82 | 5.84 |
+
+单位 ms, 括号内为最小值; CUDA 12 轮, VK 8 轮。CUDA 三个模型删后/删前(开)= 1.00/1.00/1.00。
+
+**正确性**: CUDA 输出对参考值的 max_err 删前删后逐位相同(yolo 1.669e-5/1.335e-5/6.199e-6,
+unet 1.144e-5, unifp 1.287e-5/1.144e-5/1.240e-5/2.968e-5)。ztestkit ALL GREEN 2006。
+ModelKit 自身 CMake 构建通过, `zmodelkit_runtime_test` PASS(含 CPU/CUDA/VK 三后端的公开
+`InferSession` 多输入用例)。
