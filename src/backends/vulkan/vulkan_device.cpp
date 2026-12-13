@@ -530,7 +530,9 @@ static void* alloc_type(size_t bytes, uint32_t mem_idx) {
     // 可选: 从 slab 切一块(仅当该内存类型与缓冲需求兼容)
     if (slab_total_bytes() > 0) {
         size_t off = 0;
-        const size_t align = mr.alignment ? size_t(mr.alignment) : size_t(1);
+        // 子缓冲偏移至少 16B 对齐: 缓冲基址一律支持 vec4 访问(独立分配绑在
+        // 偏移 0, 天然满足); 着色器按行距 4 的倍数即整行 vec4 读写
+        const size_t align = mr.alignment && mr.alignment > 16 ? size_t(mr.alignment) : size_t(16);
         if (VkSlab* s = slab_acquire(mem_idx, align, size_t(mr.size), &off)) {
             if (vkBindBufferMemory(v->dev, buf, s->mem, off) != VK_SUCCESS) {
                 vkDestroyBuffer(v->dev, buf, nullptr);

@@ -1,0 +1,242 @@
+#version 450
+// y[M,N] = a[M,K] × op(b): TB=0 → b 为 [K,N](行距 ldb); TB=1 → b 为 [N,K]
+// (行距 ldb, 即右乘 w^T)。a 恒为 [M,K](行距 lda), y 行距 ldc; M/N/K 任意。
+//
+// 线程块 32×8(一行线程 = 一个 warp): 工作组算 (8·TM) 行 × (32·TN) 列, 每线程
+// 持 TM×TN 寄存器累加块。K 每步推进 BK 个: a 块 [BM,BK]、b 块 [BK,BN] 经双缓冲
+// 共享内存喂给寄存器块乘加, 沿 k 的累加次序与逐元素定义相同。
+//   constant 0 = TM | (TB << 4), constant 1 = TN —— host 按形状选。
+//
+// 乘加段两套 a/b 片段交替: 先发第 kk+1 个 k 的共享读, 再做第 kk 个 k 的乘加,
+// 让共享读的延迟藏进乘加里(一个线程块只有 8 个 warp, 同步前进的 warp 相互
+// 掩不住延迟)。
+// 流水/稳态零分支/各段宏内联进 main 的做法与理由见 conv_tile.comp。装载按
+// "每线程每步至多 1 个标量"分派(小分块时全组线程都有活干): 相邻 lane 取相邻
+// 的 k(a 与 TB=1 的 b)或相邻的列(TB=0 的 b), 一条装载指令即一段连续访存。
+// 共享块每个 k 行补 1 个向量: 写入时同一行内的 8 个 k 值落在不同 bank。
+// 越界一律钳制: 行/列下标钳到末行末列(结果不写出), a 在 k ≥ K 处取 0。
+// K 步数不是预取深度 DEPTH 的倍数时, 最后一轮只做还存在的步(不为多出的步白做
+// 乘加和装载; 步数少的形状上这是主开销之一)。
+// 结果写出: 行距是 4 的倍数且基址 16B 对齐时(pc.flags)整行按 vec4 写, 否则
+// 逐元素写; N 边缘凑不满一行 vec4 的线程也走逐元素。
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(constant_id = 0) const int TM_TB = 4;
+layout(constant_id = 1) const int TN = 4;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) buffer Y { vec4 y4[]; };         // 元素 e: y4[e >> 2][e & 3]
+
+layout(push_constant) uniform Pc {
+    int M, N, K, lda, ldb, ldc;
+    int flags;                        // bit0: y 可按 vec4 写
+} pc;
+
+const int TM = TM_TB & 15;
+const int TB = TM_TB >> 4;
+const int BK = 8;                            // 每个 K 步的 k 数
+const int BM = 8 * TM, BN = 32 * TN;         // 输出块: 行数 / 列数
+const int NAG = (BM * BK + 255) / 256;       // 每线程每步装载的 a 元素数(至多)
+const int NBG = (BN * BK + 255) / 256;       // 每线程每步装载的 b 元素数(至多)
+const int SLOTS = NAG + NBG;
+const int DEPTH = SLOTS <= 4 ? 8 : SLOTS <= 8 ? 4 : 2;   // 预取深度(寄存器组数)
+const int APAD = BM / 4 + 1;                 // a 块每个 k 行的向量数(末尾 1 个补齐)
+const int BPAD = BN / 4 + 1;
+const int ASA = (BK + 1) * APAD;             // 单个缓冲的向量数(末尾 1 个废弃 k 行)
+const int ASB = (BK + 1) * BPAD;
+
+shared vec4 sAv[2 * ASA];                    // a 块 [缓冲][k][行组]
+shared vec4 sBv[2 * ASB];                    // b 块 [缓冲][k][列组]
+
+// sB 的 16B 组交换: 32 个 lane 按 TN/4 的步长读组, 把组序号高位异或进低 3 位,
+// 使每条 LDS.128 的 8 个相位各落在 8 个不同的 bank 组。
+int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
+
+// 把第 LI 步装进寄存器组 RL。a 槽: 行偏移 arow[i] + k(k 钳在末列, 越界处取 0);
+// b 槽: TB=0 取第 k 行第 bcol[i] 列, TB=1 取第 brow[i] 行第 k 列。
+#define ZNN_LOAD(LI, RL)                                                       \
+    {                                                                          \
+        const int k0 = (LI) * BK;                                              \
+        for (int i = 0; i < NAG; ++i) {                                        \
+            const int k = min(k0 + ak[i], klast);                              \
+            RL[i] = k0 + ak[i] <= klast ? a[arow[i] + k] : 0.0;                \
+        }                                                                      \
+        for (int i = 0; i < NBG; ++i) {                                        \
+            const int k = min(k0 + bk[i], klast);                              \
+            RL[NAG + i] = TB == 0 ? b[k * pc.ldb + bcol[i]] : b[brow[i] + k];  \
+        }                                                                      \
+    }
+
+// 把寄存器组 RS(上一步装入)写入共享块 SB。a 槽 s → (k = s % BK, 行 = s / BK);
+// b 槽 s → TB=0: (k = s / BN, 列 = s % BN), TB=1: (k = s % BK, 行 = s / BK)。
+// 分不到元素的槽写进废弃 k 行。b 的 16B 组同样经 swz4 落位(与读侧一致;
+// 同一 8 组内只是置换, 不影响写侧的无冲突性)。
+#define ZNN_STORE(RS, SB)                                                      \
+    {                                                                          \
+        const int ab = (SB) * ASA, bb = (SB) * ASB;                            \
+        for (int i = 0; i < NAG; ++i) {                                        \
+            const int s = tid + i * 256;                                       \
+            const bool ok = s < BM * BK;                                       \
+            const int kk = ok ? s % BK : BK, m = ok ? s / BK : 0;              \
+            sAv[ab + kk * APAD + (m >> 2)][m & 3] = RS[i];                     \
+        }                                                                      \
+        for (int i = 0; i < NBG; ++i) {                                        \
+            const int s = tid + i * 256;                                       \
+            const bool ok = s < BN * BK;                                       \
+            const int kk = ok ? (TB == 0 ? s / BN : s % BK) : BK;              \
+            const int j = ok ? (TB == 0 ? s % BN : s / BK) : 0;                \
+            sBv[bb + kk * BPAD + swz4(j >> 2)][j & 3] = RS[NAG + i];           \
+        }                                                                      \
+    }
+
+// 读共享块 CB 第 KK 个 k 的片段: FA = 本线程 TM 行的 a, FB = 本线程 TN 列的 b
+#define ZNN_READ(FA, FB, CB, KK)                                               \
+    if (TM % 4 == 0) {                                                         \
+        for (int u = 0; u < TM / 4; ++u) {                                     \
+            const vec4 v = sAv[(CB) * ASA + (KK) * APAD + row4 + u];           \
+            FA[4 * u] = v.x; FA[4 * u + 1] = v.y;                              \
+            FA[4 * u + 2] = v.z; FA[4 * u + 3] = v.w;                          \
+        }                                                                      \
+    } else {                                                                   \
+        for (int u = 0; u < TM; ++u)                                           \
+            FA[u] = sAv[(CB) * ASA + (KK) * APAD + ((TM * lr + u) >> 2)]       \
+                          [(TM * lr + u) & 3];                                 \
+    }                                                                          \
+    if (TN % 4 == 0) {                                                         \
+        for (int u = 0; u < TN / 4; ++u) {                                     \
+            const vec4 v = sBv[(CB) * ASB + (KK) * BPAD + swz4(col4 + u)];     \
+            FB[4 * u] = v.x; FB[4 * u + 1] = v.y;                              \
+            FB[4 * u + 2] = v.z; FB[4 * u + 3] = v.w;                          \
+        }                                                                      \
+    } else {                                                                   \
+        for (int u = 0; u < TN; ++u)                                           \
+            FB[u] = sBv[(CB) * ASB + (KK) * BPAD + ((TN * lc + u) >> 2)]       \
+                          [(TN * lc + u) & 3];                                 \
+    }
+
+#define ZNN_FMA(FA, FB)                                                        \
+    for (int u = 0; u < TM; ++u)                                               \
+        for (int v = 0; v < TN; ++v) acc[u][v] += FA[u] * FB[v];
+
+// 累加第 Q 步(共享块 CB 里的 BK 个 k): 片段 (fa0,fb0) 与 (fa1,fb1) 交替,
+// 每次先读下一个 k 再乘加当前 k。
+#define ZNN_MAC(Q, CB)                                                         \
+    {                                                                          \
+        float fa0[TM], fb0[TN], fa1[TM], fb1[TN];                              \
+        ZNN_READ(fa0, fb0, (CB), 0)                                            \
+        ZNN_READ(fa1, fb1, (CB), 1) ZNN_FMA(fa0, fb0)                          \
+        ZNN_READ(fa0, fb0, (CB), 2) ZNN_FMA(fa1, fb1)                          \
+        ZNN_READ(fa1, fb1, (CB), 3) ZNN_FMA(fa0, fb0)                          \
+        ZNN_READ(fa0, fb0, (CB), 4) ZNN_FMA(fa1, fb1)                          \
+        ZNN_READ(fa1, fb1, (CB), 5) ZNN_FMA(fa0, fb0)                          \
+        ZNN_READ(fa0, fb0, (CB), 6) ZNN_FMA(fa1, fb1)                          \
+        ZNN_READ(fa1, fb1, (CB), 7) ZNN_FMA(fa0, fb0)                          \
+        ZNN_FMA(fa1, fb1)                                                      \
+    }
+
+// 流水的一步: 共享块 CB 里是第 Q 步的数据(上一轮写入, 已过 barrier)。
+// 累加第 Q 步 → 把寄存器组 RS(上轮装入的第 Q+1 步)写入另一共享块 → 把第 LI 步
+// 装进寄存器组 RL(其旧内容已存走) → barrier。RS 与 RL 须是不同的寄存器组。
+// 末步之后 RS 存的是不会再读的步骤、LI ≥ steps 装的是零 a, 都无需守卫。
+#define ZNN_STEP(Q, CB, RS, LI, RL)                                            \
+    {                                                                          \
+        ZNN_MAC(Q, CB)                                                         \
+        ZNN_STORE(RS, 1 - (CB))                                                \
+        ZNN_LOAD(LI, RL)                                                       \
+        barrier();                                                             \
+    }
+
+// 寄存器组 RL 整组清零(留给流水里不存在的步骤)
+#define ZNN_ZERO(RL) for (int i = 0; i < SLOTS; ++i) RL[i] = 0.0;
+
+// 一轮 = 从第 Q 步起手写展开的 DEPTH 步(寄存器组名须写死, 故按 DEPTH 各列一份)。
+// 进第 s 步时: 共享块 s&1 放着第 s 步, 寄存器组 r[(s+1)%DEPTH] 放着第 s+1 步,
+// r[s%DEPTH] 已空; 于是本步 累加 s → 把 r[(s+1)%DEPTH] 写入另一块 →
+// 把第 s+DEPTH 步装进 r[s%DEPTH]。
+// GUARD 为 ZNN_NOCRIT 时全做(整轮放得下的稳态循环, 零分支); 为 ZNN_TAIL 时只做
+// 还存在的步(K 步数不足 DEPTH 的倍数时的尾部, 不为多出的步骤白做乘加)。
+#define ZNN_NOCRIT(Q, I)
+#define ZNN_TAIL(Q, I) if ((Q) + (I) < steps)
+#define ZNN_ROUND(Q, GUARD)                                                    \
+    {                                                                          \
+        GUARD(Q, 0)                                                            \
+        ZNN_STEP(Q, Q & 1, r1, Q + DEPTH, r0)                                  \
+        if (DEPTH == 2) {                                                      \
+            GUARD(Q, 1) ZNN_STEP(Q + 1, (Q + 1) & 1, r0, Q + DEPTH + 1, r1)    \
+        } else if (DEPTH == 4) {                                               \
+            GUARD(Q, 1) ZNN_STEP(Q + 1, (Q + 1) & 1, r2, Q + DEPTH + 1, r1)    \
+            GUARD(Q, 2) ZNN_STEP(Q + 2, (Q + 2) & 1, r3, Q + DEPTH + 2, r2)    \
+            GUARD(Q, 3) ZNN_STEP(Q + 3, (Q + 3) & 1, r0, Q + DEPTH + 3, r3)    \
+        } else {                                                               \
+            GUARD(Q, 1) ZNN_STEP(Q + 1, (Q + 1) & 1, r2, Q + DEPTH + 1, r1)    \
+            GUARD(Q, 2) ZNN_STEP(Q + 2, (Q + 2) & 1, r3, Q + DEPTH + 2, r2)    \
+            GUARD(Q, 3) ZNN_STEP(Q + 3, (Q + 3) & 1, r4, Q + DEPTH + 3, r3)    \
+            GUARD(Q, 4) ZNN_STEP(Q + 4, (Q + 4) & 1, r5, Q + DEPTH + 4, r4)    \
+            GUARD(Q, 5) ZNN_STEP(Q + 5, (Q + 5) & 1, r6, Q + DEPTH + 5, r5)    \
+            GUARD(Q, 6) ZNN_STEP(Q + 6, (Q + 6) & 1, r7, Q + DEPTH + 6, r6)    \
+            GUARD(Q, 7) ZNN_STEP(Q + 7, (Q + 7) & 1, r0, Q + DEPTH + 7, r7)    \
+        }                                                                      \
+    }
+
+void main() {
+    const int tid = int(gl_LocalInvocationIndex);
+    const int lr = int(gl_LocalInvocationID.y), lc = int(gl_LocalInvocationID.x);
+    const int m0 = int(gl_WorkGroupID.y) * BM, j0 = int(gl_WorkGroupID.x) * BN;
+    const int steps = (pc.K + BK - 1) / BK;     // K 步数
+    const int klast = pc.K - 1;
+    const bool VY = (pc.flags & 1) != 0;        // y 可按 vec4 写
+    const int row4 = TM / 4 * lr, col4 = TN / 4 * lc;
+
+    // 本线程各装载槽的行/列偏移与 k 下标(钳制在界内; 越界步靠 a 置 0 抵消)
+    int arow[NAG], ak[NAG], brow[NBG], bcol[NBG], bk[NBG];
+    for (int i = 0; i < NAG; ++i) {
+        const int s = tid + i * 256;
+        arow[i] = min(m0 + s / BK, pc.M - 1) * pc.lda;
+        ak[i] = s % BK;
+    }
+    for (int i = 0; i < NBG; ++i) {
+        const int s = tid + i * 256;
+        brow[i] = min(j0 + s / BK, pc.N - 1) * pc.ldb;
+        bcol[i] = min(j0 + s % BN, pc.N - 1);
+        bk[i] = TB == 0 ? s / BN : s % BK;
+    }
+
+    float acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
+
+    // 序言: 前 DEPTH 步各装进一组寄存器(不存在的步留 0), 第 0 步写入共享块 0
+    float r0[SLOTS], r1[SLOTS], r2[SLOTS], r3[SLOTS];
+    float r4[SLOTS], r5[SLOTS], r6[SLOTS], r7[SLOTS];
+    ZNN_LOAD(0, r0)
+    if (DEPTH > 1) { if (1 < steps) ZNN_LOAD(1, r1) else ZNN_ZERO(r1) }
+    if (DEPTH > 2) { if (2 < steps) ZNN_LOAD(2, r2) else ZNN_ZERO(r2) }
+    if (DEPTH > 3) { if (3 < steps) ZNN_LOAD(3, r3) else ZNN_ZERO(r3) }
+    if (DEPTH > 4) { if (4 < steps) ZNN_LOAD(4, r4) else ZNN_ZERO(r4) }
+    if (DEPTH > 5) { if (5 < steps) ZNN_LOAD(5, r5) else ZNN_ZERO(r5) }
+    if (DEPTH > 6) { if (6 < steps) ZNN_LOAD(6, r6) else ZNN_ZERO(r6) }
+    if (DEPTH > 7) { if (7 < steps) ZNN_LOAD(7, r7) else ZNN_ZERO(r7) }
+    ZNN_STORE(r0, 0)
+    barrier();
+
+    int q = 0;
+    for (; q + DEPTH <= steps; q += DEPTH) ZNN_ROUND(q, ZNN_NOCRIT)
+    ZNN_ROUND(q, ZNN_TAIL)
+
+    const int rbase = m0 + TM * lr;            // 本线程首行 / 首列
+    const int cbase = j0 + TN * lc;
+    const int row0 = rbase * pc.ldc + cbase;   // 首行首列的元素偏移
+    for (int u = 0; u < TM; ++u) {
+        if (rbase + u >= pc.M) continue;
+        if (VY && TN % 4 == 0 && cbase + TN <= pc.N) {   // 整行 vec4 写
+            for (int g = 0; g < TN / 4; ++g)
+                y4[(row0 + u * pc.ldc) / 4 + g] =
+                    vec4(acc[u][4 * g], acc[u][4 * g + 1], acc[u][4 * g + 2], acc[u][4 * g + 3]);
+        } else {
+            for (int v = 0; v < TN; ++v)
+                if (cbase + v < pc.N)
+                    y4[(row0 + u * pc.ldc + v) >> 2][(row0 + u * pc.ldc + v) & 3] = acc[u][v];
+        }
+    }
+}

@@ -18,6 +18,7 @@
 #include "backends/vulkan/gen/common.h"
 #include "backends/vulkan/gen/gemm.h"
 #include "backends/vulkan/gen/gemm_big.h"
+#include "backends/vulkan/gen/gemm_tile.h"
 #include "backends/vulkan/gen/reduce.h"
 #include "backends/vulkan/gen/softmax.h"
 #include "backends/vulkan/gen/softmaxdim.h"
@@ -175,14 +176,84 @@ bool gemm(const float* A, int lda, const float* Bp, int ldb,
 }
 } // namespace
 
-// 内核选择(cuBLAS 同做法): 小中规模 32×32(占用高), 大规模 64×64
-// (B 装载摊销翻倍, 大工作集不崩塌); 交叉点 ~50 GFLOP(实测)
+// ---- GEMM 派发(shaders/gemm_tile.comp) ----
+// y[M,N] = a[M,K] × op(b): tb=0 → b 为 [K,N](行距 N); tb=1 → b 为 [N,K]
+// (行距 K, 即右乘 w^T)。a 的行距恒为 K, y 的行距恒为 N。
+// 线程块 32×8, 每线程 TM×TN 寄存器块 → 工作组算 (8·TM) 行 × (32·TN) 列。
+// 分块按实测拟合的时间模型选: 时间 ≈ 波数 ceil(工作组数 / kGemmWave) × (每组固定
+// 开销 + 每步耗时 × K 步数) —— 固定开销是启动/序言/写回, 每步耗时是主循环; 小块并行
+// 度高、大块效率高, 不满一波的工作组也占一整波。每步耗时与固定开销由 68 个形状 ×
+// 16 分块逐个固定实测后最小二乘拟合(RTX 4070 Ti SUPER), 按模型选的总时间距逐形状
+// 最优 0.8%。表内数值单位 10 ns(ZNN_VK_GEMM_TILE=TMxTN 固定分块可复测)。
 namespace {
-void* gemm_pipeline(int64_t flops, int big_c0) {
-    if (flops >= (int64_t)50 << 30) {   // ≥50 GFLOP → 64×64 大内核
-        return bridge::get_pipeline(spirv::gemm_big, spirv::gemm_big_bytes, big_c0, 0);
+constexpr int kGemmBk = 8;                    // 每个 K 步的 k 数(= 着色器 BK)
+constexpr int kGemmWave = 66;                 // 每波的工作组数(桌面独显: SM 数)
+constexpr int64_t kGemmWaveCost = 11;         // 每个工作组每波的固定开销(10 ns)
+struct GemmTile { int tm, tn, step; };        // step: 每个 K 步的耗时(10 ns)
+constexpr GemmTile kGemmTiles[] = {
+    {1, 1, 12}, {2, 1, 16}, {4, 1, 12}, {8, 1, 21},
+    {1, 2, 20}, {2, 2, 23}, {4, 2, 20}, {8, 2, 31},
+    {1, 4, 21}, {2, 4, 24}, {4, 4, 25}, {8, 4, 38},
+    {1, 8, 55}, {2, 8, 54}, {4, 8, 59}, {8, 8, 86}};
+
+// 选中返回 true 并给出 TM/TN; 无可用块(共享内存不足)返回 false
+bool gemm_tile_select(int64_t m, int64_t n, int64_t k, int& tm, int& tn) {
+    // ZNN_VK_GEMM_TILE: "TMxTN" 固定分块(同二进制对照用)
+    const char* forced = std::getenv("ZNN_VK_GEMM_TILE");
+    if (forced && !*forced) forced = nullptr;
+    const size_t shared_cap = shared_memory_bytes();
+    const int64_t steps = (k + kGemmBk - 1) / kGemmBk;
+    int64_t best = -1;
+    for (const GemmTile& t : kGemmTiles) {
+        // 双缓冲 × (BK+1) 个 k 行 × (行/列向量数 + 1 个补齐) × 16B
+        const size_t shared = 2 * 16 * (kGemmBk + 1) * (2 * t.tm + 8 * t.tn + 2);
+        if (shared > shared_cap) continue;
+        if (forced) {
+            int ftm = 0, ftn = 0;
+            if (std::sscanf(forced, "%dx%d", &ftm, &ftn) != 2
+                || ftm != t.tm || ftn != t.tn) continue;
+        }
+        const int64_t blocks = ((m + 8 * t.tm - 1) / (8 * t.tm))
+                             * ((n + 32 * t.tn - 1) / (32 * t.tn));
+        const int64_t waves = (blocks + kGemmWave - 1) / kGemmWave;
+        const int64_t cost = (kGemmWaveCost + t.step * steps) * waves;
+        if (best < 0 || cost < best) { best = cost; tm = t.tm; tn = t.tn; }
     }
-    return bridge::get_pipeline(spirv::gemm, spirv::gemm_bytes, big_c0, 0);
+    return best >= 0;
+}
+
+// 通用核(ZNN_VK_GEMM_TILE=0): 小中规模 32×32, 大规模 64×64, 交叉点 ~50 GFLOP
+void* gemm_pipeline(int64_t flops, int tb) {
+    if (flops >= (int64_t(50) << 30))
+        return bridge::get_pipeline(spirv::gemm_big, spirv::gemm_big_bytes, tb, 0);
+    return bridge::get_pipeline(spirv::gemm, spirv::gemm_bytes, tb, 0);
+}
+
+void gemm_dispatch(const Tensor& a, const Tensor& b, Tensor& y,
+                   int M, int N, int K, int tb) {
+    // flags bit0: y 可整行按 vec4 写(行距是 4 的倍数; 缓冲基址至少 16B 对齐)
+    const int flags = N % 4 == 0 ? 1 : 0;
+    struct { int32_t M, N, K, lda, ldb, ldc, flags; } pc{M, N, K, K, tb ? K : N, N,
+                                                          flags};
+    int tm = 0, tn = 0;
+    const char* forced = std::getenv("ZNN_VK_GEMM_TILE");
+    const bool legacy = forced && std::strcmp(forced, "0") == 0;
+    if (!legacy && K > 0 && y.numel() && gemm_tile_select(M, N, K, tm, tn)) {
+        void* p = bridge::get_pipeline(spirv::gemm_tile, spirv::gemm_tile_bytes,
+                                       unsigned(tm) | (unsigned(tb) << 4), unsigned(tn), 3);
+        require(p, "gemm tile pipeline");
+        bridge::dispatch(p, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
+                         (unsigned)((N + 32 * tn - 1) / (32 * tn)),
+                         (unsigned)((M + 8 * tm - 1) / (8 * tm)), 1);
+        return;
+    }
+    void* p = gemm_pipeline(int64_t(M) * N * K * 2, tb);
+    require(p, "gemm pipeline");
+    const int64_t flops = int64_t(M) * N * K * 2;
+    const bool big = flops >= (int64_t(50) << 30);
+    const int tile = big ? 64 : 32, mstep = big ? 64 : 128;   // 32 核 M 持久化: 每组 4 行块
+    bridge::dispatch(p, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
+                     (uint32_t)((N + tile - 1) / tile), (uint32_t)((M + mstep - 1) / mstep), 1);
 }
 } // namespace
 
@@ -193,38 +264,18 @@ void matmul_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     Tensor& y = *out[0];
     require(a.is_contiguous() && b.is_contiguous() && y.is_contiguous(),
             "matmul needs contiguous");
-    const int M = (int)a.size(0), K = (int)a.size(1), N = (int)b.size(1);
-    const int64_t flops = (int64_t)M * N * K * 2;
-    const bool big = flops >= (int64_t)50 << 30;
-    const int tile = big ? 64 : 32;
-    const int mstep = big ? 64 : 128;    // 32 核 M 持久化: 每组连做 4 行块
-    void* p = gemm_pipeline(flops, 0);
-    require(p, "gemm pipeline");
-    struct { int32_t M, N, K, lda, ldb, ldc; } pc{M, N, K, K, N, N};
-    const uint32_t gx = (uint32_t)((N + tile - 1) / tile);
-    const uint32_t gy = (uint32_t)((M + mstep - 1) / mstep);
-    bridge::dispatch(p, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc), gx, gy, 1);
+    gemm_dispatch(a, b, y, int(a.size(0)), int(b.size(1)), int(a.size(1)), 0);
 }
 
 void linear_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                    const void*) {
-    // y = x @ w^T (+b 经后续 add 广播, 由算子组合层处理); TB=1
+    // y = x @ w^T (+b 经后续 add 广播, 由算子组合层处理); tb=1
     const Tensor& x = *in[0];
     const Tensor& w = *in[1];
     Tensor& y = *out[0];
     require(x.is_contiguous() && w.is_contiguous() && y.is_contiguous(),
             "linear needs contiguous");
-    const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
-    const int64_t flops = (int64_t)M * N * K * 2;
-    const bool big = flops >= (int64_t)50 << 30;
-    const int tile = big ? 64 : 32;
-    void* p = gemm_pipeline(flops, 1);
-    require(p, "gemm-t pipeline");
-    struct { int32_t M, N, K, lda, ldb, ldc; } pc{M, N, K, K, K, N};
-    const int mstep = big ? 64 : 128;   // 32 核 M 持久化(与 matmul 同)
-    const uint32_t gx = (uint32_t)((N + tile - 1) / tile);
-    const uint32_t gy = (uint32_t)((M + mstep - 1) / mstep);
-    bridge::dispatch(p, vhandle(x), vhandle(w), vhandle(y), &pc, sizeof(pc), gx, gy, 1);
+    gemm_dispatch(x, w, y, int(x.size(0)), int(w.size(0)), int(x.size(1)), 1);
     // bias: 复用 elementwise 全维广播加(b[N] 对 y[M,N] 右对齐广播;
     // 此前直接抛错 —— common.comp 的 stride-map 广播本就支持行向量)
     if (in.size() > 2 && in[2]) {
@@ -804,13 +855,8 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
-        const int M=int(w.size(0)), N=int(x.size(2)*x.size(3)), K=int(x.size(1));
-        const int64_t flops=int64_t(M)*N*K*2;
-        const bool big=flops >= (int64_t(50)<<30);
-        auto p=gemm_pipeline(flops,0); require(p,"pointwise gemm pipeline");
-        struct {int32_t M,N,K,lda,ldb,ldc;} pc{M,N,K,K,N,N};
-        bridge::dispatch(p,vhandle(w),vhandle(x),vhandle(y),&pc,sizeof(pc),
-            (N+(big?63:31))/(big?64:32),(M+(big?63:127))/(big?64:128),1);
+        // a = 权重 [O, Cin], b = 输入 [Cin, H·W]
+        gemm_dispatch(w, x, y, int(w.size(0)), int(x.size(2) * x.size(3)), int(x.size(1)), 0);
         conv_gemm_epilogue(bias, *o, y);
         return;
     }

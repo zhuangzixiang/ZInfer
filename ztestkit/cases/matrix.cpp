@@ -208,6 +208,19 @@ ZTK_CASE(matrix_library_boundaries, false) {
           "convolution spatial tile tail and group/batch offsets");
 }
 
+// K 步边界: K 取 8 个一步的边界两侧与预取深度(2/4/8)倍数附近(1..73), 流水尾部只做
+// 还存在的步; N 为 4 的倍数与否则分别走整行 vec4 写回与逐元素写回; matmul 与
+// linear(w^T) 两种 b 排布
+ZTK_CASE(gemm_step_boundaries, false) {
+    for(int k : {1,2,7,8,9,15,16,17,23,24,25,64,65,72,73}) for(int n : {12,13}) {
+        auto a=Tensor::randn({37,k},1915), b=Tensor::randn({k,n},1916), w=Tensor::randn({n,k},1917);
+        check(max_diff(back(Tensor::matmul(on(ztk_dev,a),on(ztk_dev,b))),Tensor::matmul(a,b))<2e-4f,
+              "GEMM K-step tails (matmul)");
+        check(max_diff(back(Tensor::linear(on(ztk_dev,a),on(ztk_dev,w))),Tensor::linear(a,w))<2e-4f,
+              "GEMM K-step tails (linear)");
+    }
+}
+
 ZTK_CASE(convolution_tile_boundaries, false) {
     for(int channels : {8,10,16,34}) for(int groups : {1,2}) for(int stride : {1,2}) for(int dilation : {1,2}) {
         auto x=Tensor::randn({2,6,11,13},901);
