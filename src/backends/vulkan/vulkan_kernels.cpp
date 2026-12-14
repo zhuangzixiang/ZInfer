@@ -222,15 +222,23 @@ bool gemm_tile_select(int64_t m, int64_t n, int64_t k, int& tm, int& tn) {
     return best >= 0;
 }
 
+// 精度档 → 着色器特化常量 P: 与 CUDA 对称(FP16/BF16/TF32 = 输入 RN 量化 + FP32
+// 累加); AUTO 在 VK 上无更快档位, 取 F32(CUDA 的 AUTO 走 TF32 是因 Tensor Core 更快)
+unsigned precision_code(Precision p) {
+    return p == Precision::FP16 ? 1u : p == Precision::BF16 ? 2u
+         : p == Precision::TF32 ? 3u : 0u;
+}
+
 // 通用核(ZNN_VK_GEMM_TILE=0): 小中规模 32×32, 大规模 64×64, 交叉点 ~50 GFLOP
-void* gemm_pipeline(int64_t flops, int tb) {
+void* gemm_pipeline(int64_t flops, int tb, unsigned prec) {
     if (flops >= (int64_t(50) << 30))
-        return bridge::get_pipeline(spirv::gemm_big, spirv::gemm_big_bytes, tb, 0);
-    return bridge::get_pipeline(spirv::gemm, spirv::gemm_bytes, tb, 0);
+        return bridge::get_pipeline(spirv::gemm_big, spirv::gemm_big_bytes, tb, 0, 3,
+                                    prec);
+    return bridge::get_pipeline(spirv::gemm, spirv::gemm_bytes, tb, 0, 3, prec);
 }
 
 void gemm_dispatch(const Tensor& a, const Tensor& b, Tensor& y,
-                   int M, int N, int K, int tb) {
+                   int M, int N, int K, int tb, Precision p) {
     // flags bit0: y 可整行按 vec4 写(行距是 4 的倍数; 缓冲基址至少 16B 对齐)
     const int flags = N % 4 == 0 ? 1 : 0;
     struct { int32_t M, N, K, lda, ldb, ldc, flags; } pc{M, N, K, K, tb ? K : N, N,
@@ -239,35 +247,37 @@ void gemm_dispatch(const Tensor& a, const Tensor& b, Tensor& y,
     const char* forced = std::getenv("ZNN_VK_GEMM_TILE");
     const bool legacy = forced && std::strcmp(forced, "0") == 0;
     if (!legacy && K > 0 && y.numel() && gemm_tile_select(M, N, K, tm, tn)) {
-        void* p = bridge::get_pipeline(spirv::gemm_tile, spirv::gemm_tile_bytes,
-                                       unsigned(tm) | (unsigned(tb) << 4), unsigned(tn), 3);
-        require(p, "gemm tile pipeline");
-        bridge::dispatch(p, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
+        void* tile_pipe = bridge::get_pipeline(spirv::gemm_tile, spirv::gemm_tile_bytes,
+                                               unsigned(tm) | (unsigned(tb) << 4), unsigned(tn),
+                                               3, precision_code(p));
+        require(tile_pipe, "gemm tile pipeline");
+        bridge::dispatch(tile_pipe, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
                          (unsigned)((N + 32 * tn - 1) / (32 * tn)),
                          (unsigned)((M + 8 * tm - 1) / (8 * tm)), 1);
         return;
     }
-    void* p = gemm_pipeline(int64_t(M) * N * K * 2, tb);
-    require(p, "gemm pipeline");
+    void* pipe = gemm_pipeline(int64_t(M) * N * K * 2, tb, precision_code(p));
+    require(pipe, "gemm pipeline");
     const int64_t flops = int64_t(M) * N * K * 2;
     const bool big = flops >= (int64_t(50) << 30);
     const int tile = big ? 64 : 32, mstep = big ? 64 : 128;   // 32 核 M 持久化: 每组 4 行块
-    bridge::dispatch(p, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
+    bridge::dispatch(pipe, vhandle(a), vhandle(b), vhandle(y), &pc, sizeof(pc),
                      (uint32_t)((N + tile - 1) / tile), (uint32_t)((M + mstep - 1) / mstep), 1);
 }
 } // namespace
 
-void matmul_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+void matmul_vulkan(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                    const void*) {
     const Tensor& a = *in[0];
     const Tensor& b = *in[1];
     Tensor& y = *out[0];
     require(a.is_contiguous() && b.is_contiguous() && y.is_contiguous(),
             "matmul needs contiguous");
-    gemm_dispatch(a, b, y, int(a.size(0)), int(b.size(1)), int(a.size(1)), 0);
+    gemm_dispatch(a, b, y, int(a.size(0)), int(b.size(1)), int(a.size(1)), 0,
+                  ctx.precision);
 }
 
-void linear_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+void linear_vulkan(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                    const void*) {
     // y = x @ w^T (+b 经后续 add 广播, 由算子组合层处理); tb=1
     const Tensor& x = *in[0];
@@ -275,7 +285,8 @@ void linear_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     Tensor& y = *out[0];
     require(x.is_contiguous() && w.is_contiguous() && y.is_contiguous(),
             "linear needs contiguous");
-    gemm_dispatch(x, w, y, int(x.size(0)), int(w.size(0)), int(x.size(1)), 1);
+    gemm_dispatch(x, w, y, int(x.size(0)), int(w.size(0)), int(x.size(1)), 1,
+                  ctx.precision);
     // bias: 复用 elementwise 全维广播加(b[N] 对 y[M,N] 右对齐广播;
     // 此前直接抛错 —— common.comp 的 stride-map 广播本就支持行向量)
     if (in.size() > 2 && in[2]) {
@@ -853,7 +864,7 @@ bool conv_tile_select(int64_t m, int64_t spatial, int64_t k, int64_t taps,
 }
 } // namespace
 
-void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+void conv2d_vulkan(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                    const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x = *in[0];
@@ -864,14 +875,16 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
         // a = 权重 [O, Cin], b = 输入 [Cin, H·W]
-        gemm_dispatch(w, x, y, int(w.size(0)), int(x.size(2) * x.size(3)), int(x.size(1)), 0);
+        gemm_dispatch(w, x, y, int(w.size(0)), int(x.size(2) * x.size(3)), int(x.size(1)),
+                      0, ctx.precision);
         conv_gemm_epilogue(bias, *o, y);
         return;
     }
     ConvPc pc = conv_pc(x, w, y, *o);
     pc.has_bias = bias ? 1 : 0;
     // 空间卷积(每组输入通道 >1): implicit GEMM; 1×1 已由上方 GEMM 路径接手,
-    // 深度卷积 K 只有抽头数, 无复用可言 —— 留在朴素核
+    // 深度卷积 K 只有抽头数, 无复用可言 —— 留在朴素核(CUDA 的直接卷积核同样
+    // 不走精度档)
     int tm = 0, tn = 0;
     const int64_t taps = w.size(2) * w.size(3);
     if (taps > 1 && taps <= kConvTileTaps && x.size(1) > o->groups && y.numel()
@@ -884,7 +897,7 @@ void conv2d_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         const unsigned spec = unsigned(tm)
                             + (taps <= kConvTileTbk ? unsigned(taps) << 4 : 0u);
         void* p = bridge::get_pipeline(spirv::conv_tile, spirv::conv_tile_bytes,
-                                       spec, unsigned(tn), 4);
+                                       spec, unsigned(tn), 4, precision_code(ctx.precision));
         require(p, "conv tile pipeline");
         const VBuf bufs[4] = {vhandle(x), vhandle(w),
                               bias ? vhandle(*bias) : vhandle(x), vhandle(y)};

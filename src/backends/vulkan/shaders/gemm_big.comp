@@ -6,6 +6,7 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(constant_id = 0) const int TB = 0;
+layout(constant_id = 2) const int P = 0;   // 精度档: 0=F32, 1=FP16, 2=BF16, 3=TF32
 
 layout(binding = 0) readonly buffer Abuf { float a[]; };
 layout(binding = 1) readonly buffer Bbuf { float b[]; };
@@ -18,6 +19,25 @@ layout(push_constant) uniform Pc {
 
 shared float sA[2][64][16];
 shared float sB[2][16][64];
+
+// 精度档量化(与 CUDA 的 cublasEx 路径对称): 输入按 RN 舍入, 累加保持 FP32;
+// 纯位运算, P 特化后未选中的分支整体消失(与 gemm_tile.comp 同款)。
+float q_f16(float v) {
+    const uint x = floatBitsToUint(v);
+    const uint s = x & 0x80000000u;
+    const uint e = (x >> 23) & 0xFFu;
+    const uint m = x & 0x7FFFFFu;
+    if (e < 113u) return uintBitsToFloat(s);
+    if (e > 142u) return e == 255u ? v : uintBitsToFloat(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) t += 1u;
+    const uint h = ((e - 112u) << 10) | t;
+    if (h >= 0x7C00u) return uintBitsToFloat(s | 0x7F800000u);
+    return uintBitsToFloat(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) { uint x = floatBitsToUint(v); x += 0x7FFFu + ((x >> 16) & 1u); return uintBitsToFloat(x & 0xFFFF0000u); }
+float q_tf32(float v) { uint x = floatBitsToUint(v); x += 0x1FFFu + ((x >> 13) & 1u); return uintBitsToFloat(x & 0xFFFFE000u); }
+#define ZNN_Q(v) (P == 1 ? q_f16(v) : (P == 2 ? q_bf16(v) : (P == 3 ? q_tf32(v) : (v))))
 
 void main() {
     const int i0 = int(gl_WorkGroupID.y) * 64;
@@ -38,21 +58,21 @@ void main() {
         const int kA = 0 + lc;          // A 的列
         const int kB = 0 + lr;          // B 的行(此前误用 lc —— ones 测试不可见)
         const int r = i0 + 4 * lr;
-        ra0 = (r < pc.M && kA < pc.K) ? a[r * pc.lda + kA] : 0.0;
-        ra1 = (r + 1 < pc.M && kA < pc.K) ? a[(r + 1) * pc.lda + kA] : 0.0;
-        ra2 = (r + 2 < pc.M && kA < pc.K) ? a[(r + 2) * pc.lda + kA] : 0.0;
-        ra3 = (r + 3 < pc.M && kA < pc.K) ? a[(r + 3) * pc.lda + kA] : 0.0;
+        ra0 = (r < pc.M && kA < pc.K) ? ZNN_Q(a[r * pc.lda + kA]) : 0.0;
+        ra1 = (r + 1 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 1) * pc.lda + kA]) : 0.0;
+        ra2 = (r + 2 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 2) * pc.lda + kA]) : 0.0;
+        ra3 = (r + 3 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 3) * pc.lda + kA]) : 0.0;
         const int j = j0 + 4 * lc;
         if (TB == 0) {
-            rb0 = (kB < pc.K && j < pc.N) ? b[kB * pc.ldb + j] : 0.0;
-            rb1 = (kB < pc.K && j + 1 < pc.N) ? b[kB * pc.ldb + j + 1] : 0.0;
-            rb2 = (kB < pc.K && j + 2 < pc.N) ? b[kB * pc.ldb + j + 2] : 0.0;
-            rb3 = (kB < pc.K && j + 3 < pc.N) ? b[kB * pc.ldb + j + 3] : 0.0;
+            rb0 = (kB < pc.K && j < pc.N) ? ZNN_Q(b[kB * pc.ldb + j]) : 0.0;
+            rb1 = (kB < pc.K && j + 1 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 1]) : 0.0;
+            rb2 = (kB < pc.K && j + 2 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 2]) : 0.0;
+            rb3 = (kB < pc.K && j + 3 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 3]) : 0.0;
         } else {
-            rb0 = (j < pc.N && kB < pc.K) ? b[j * pc.ldb + kB] : 0.0;
-            rb1 = (j + 1 < pc.N && kB < pc.K) ? b[(j + 1) * pc.ldb + kB] : 0.0;
-            rb2 = (j + 2 < pc.N && kB < pc.K) ? b[(j + 2) * pc.ldb + kB] : 0.0;
-            rb3 = (j + 3 < pc.N && kB < pc.K) ? b[(j + 3) * pc.ldb + kB] : 0.0;
+            rb0 = (j < pc.N && kB < pc.K) ? ZNN_Q(b[j * pc.ldb + kB]) : 0.0;
+            rb1 = (j + 1 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 1) * pc.ldb + kB]) : 0.0;
+            rb2 = (j + 2 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 2) * pc.ldb + kB]) : 0.0;
+            rb3 = (j + 3 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 3) * pc.ldb + kB]) : 0.0;
         }
     }
 
@@ -76,21 +96,21 @@ void main() {
             const int kA = k0 + 16 + lc;
             const int kB = k0 + 16 + lr;
             const int r = i0 + 4 * lr;
-            ra0 = (r < pc.M && kA < pc.K) ? a[r * pc.lda + kA] : 0.0;
-            ra1 = (r + 1 < pc.M && kA < pc.K) ? a[(r + 1) * pc.lda + kA] : 0.0;
-            ra2 = (r + 2 < pc.M && kA < pc.K) ? a[(r + 2) * pc.lda + kA] : 0.0;
-            ra3 = (r + 3 < pc.M && kA < pc.K) ? a[(r + 3) * pc.lda + kA] : 0.0;
+            ra0 = (r < pc.M && kA < pc.K) ? ZNN_Q(a[r * pc.lda + kA]) : 0.0;
+            ra1 = (r + 1 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 1) * pc.lda + kA]) : 0.0;
+            ra2 = (r + 2 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 2) * pc.lda + kA]) : 0.0;
+            ra3 = (r + 3 < pc.M && kA < pc.K) ? ZNN_Q(a[(r + 3) * pc.lda + kA]) : 0.0;
             const int j = j0 + 4 * lc;
             if (TB == 0) {
-                rb0 = (kB < pc.K && j < pc.N) ? b[kB * pc.ldb + j] : 0.0;
-                rb1 = (kB < pc.K && j + 1 < pc.N) ? b[kB * pc.ldb + j + 1] : 0.0;
-                rb2 = (kB < pc.K && j + 2 < pc.N) ? b[kB * pc.ldb + j + 2] : 0.0;
-                rb3 = (kB < pc.K && j + 3 < pc.N) ? b[kB * pc.ldb + j + 3] : 0.0;
+                rb0 = (kB < pc.K && j < pc.N) ? ZNN_Q(b[kB * pc.ldb + j]) : 0.0;
+                rb1 = (kB < pc.K && j + 1 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 1]) : 0.0;
+                rb2 = (kB < pc.K && j + 2 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 2]) : 0.0;
+                rb3 = (kB < pc.K && j + 3 < pc.N) ? ZNN_Q(b[kB * pc.ldb + j + 3]) : 0.0;
             } else {
-                rb0 = (j < pc.N && kB < pc.K) ? b[j * pc.ldb + kB] : 0.0;
-                rb1 = (j + 1 < pc.N && kB < pc.K) ? b[(j + 1) * pc.ldb + kB] : 0.0;
-                rb2 = (j + 2 < pc.N && kB < pc.K) ? b[(j + 2) * pc.ldb + kB] : 0.0;
-                rb3 = (j + 3 < pc.N && kB < pc.K) ? b[(j + 3) * pc.ldb + kB] : 0.0;
+                rb0 = (j < pc.N && kB < pc.K) ? ZNN_Q(b[j * pc.ldb + kB]) : 0.0;
+                rb1 = (j + 1 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 1) * pc.ldb + kB]) : 0.0;
+                rb2 = (j + 2 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 2) * pc.ldb + kB]) : 0.0;
+                rb3 = (j + 3 < pc.N && kB < pc.K) ? ZNN_Q(b[(j + 3) * pc.ldb + kB]) : 0.0;
             }
         }
         // ---- 从共享[cur] 计算 ----

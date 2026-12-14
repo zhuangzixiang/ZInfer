@@ -25,6 +25,7 @@ layout(local_size_x = 32, local_size_y = 8) in;
 
 layout(constant_id = 0) const int TM_TAPS = 4;
 layout(constant_id = 1) const int TN = 4;
+layout(constant_id = 2) const int P = 0;   // 精度档: 0=F32, 1=FP16, 2=BF16, 3=TF32
 
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer Wt { float wt[]; };
@@ -58,6 +59,34 @@ shared int sTapC[TAPS_MAX];                    // 通用路径: 抽头 → 输�
 // 使 TN ≤ 32 时每条 LDS.128 的 8 个相位各落在 8 个不同的 bank 组。
 int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
 
+// 精度档量化(与 CUDA 的 cublasEx 路径对称): 输入按 RN 舍入到目标格式, 累加保持
+// FP32。纯位运算, 不依赖 shaderFloat16 特性; P 特化后未选中的分支整体消失。
+// 与 __float2half 的差别只在 f16 次正规段(|v| < 6e-5, 冲洗为 0)。
+float q_f16(float v) {
+    const uint x = floatBitsToUint(v);
+    const uint s = x & 0x80000000u;
+    const uint e = (x >> 23) & 0xFFu;
+    const uint m = x & 0x7FFFFFu;
+    if (e < 113u) return uintBitsToFloat(s);
+    if (e > 142u) return e == 255u ? v : uintBitsToFloat(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) t += 1u;
+    const uint h = ((e - 112u) << 10) | t;          // 进位自然并入指数
+    if (h >= 0x7C00u) return uintBitsToFloat(s | 0x7F800000u);
+    return uintBitsToFloat(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) {                             // 尾数 23→7 位, RN-even
+    uint x = floatBitsToUint(v);
+    x += 0x7FFFu + ((x >> 16) & 1u);
+    return uintBitsToFloat(x & 0xFFFF0000u);
+}
+float q_tf32(float v) {                             // 尾数 23→10 位, RN-even
+    uint x = floatBitsToUint(v);
+    x += 0x1FFFu + ((x >> 13) & 1u);
+    return uintBitsToFloat(x & 0xFFFFE000u);
+}
+#define ZNN_Q(v) (P == 1 ? q_f16(v) : (P == 2 ? q_bf16(v) : (P == 3 ? q_tf32(v) : (v))))
+
 // 把第 LI 步装进寄存器组 RL。权重按预算行偏移取; 输入单段核按预算像素偏移取
 // (无效槽读后置 0), 通用路径查共享抽头表取(越界补 0)。
 #define ZNN_LOAD(LI, RL)                                                       \
@@ -68,19 +97,19 @@ int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
         const int xb = plane + ch * pc.h * pc.w;                                \
         const int wb = wb0 + ch * taps + t0;                                   \
         for (int k = 0; k < NAS; ++k)                                          \
-            RL[k] = (LI) < steps ? wt[wb + arow[k]] : 0.0; /* 越界步权重置 0 */ \
+            RL[k] = (LI) < steps ? ZNN_Q(wt[wb + arow[k]]) : 0.0;              \
         for (int k = 0; k < NSLOT; ++k) {                                      \
             const int e = tr + k * step;                                       \
             float v = 0.0;                                                     \
             if (TAPS_C > 0) {                                                  \
-                const float r = x[xb + xoff[k]];  /* 偏移已钳制, 恒在界内 */   \
+                const float r = ZNN_Q(x[xb + xoff[k]]); /* 偏移已钳制, 恒在界内 */ \
                 v = xval[k] ? r : 0.0;            /* 无效槽(含 e ≥ TBK)置 0 */  \
             } else if (e < tc) {                 /* 通用路径: 末段可不足 */    \
                 const int tap = t0 + e;                                        \
                 const int ih = base_row + sTapR[tap];                          \
                 const int iw = base_col + sTapC[tap];                          \
                 v = ih >= 0 && ih < pc.h && iw >= 0 && iw < pc.w               \
-                    ? x[xb + ih * pc.w + iw] : 0.0;                            \
+                    ? ZNN_Q(x[xb + ih * pc.w + iw]) : 0.0;                     \
             }                                                                  \
             RL[NAS + k] = v;                                                   \
         }                                                                      \

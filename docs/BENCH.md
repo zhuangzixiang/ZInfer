@@ -1065,3 +1065,26 @@ cuda_backend.hpp 10 行、cuda_device.cu 图相关 38 行, 合计 −81/+6); Mod
 unet 1.144e-5, unifp 1.287e-5/1.144e-5/1.240e-5/2.968e-5)。ztestkit ALL GREEN 2006。
 ModelKit 自身 CMake 构建通过, `zmodelkit_runtime_test` PASS(含 CPU/CUDA/VK 三后端的公开
 `InferSession` 多输入用例)。
+
+## [P5] set_precision 全后端对称: Vulkan 补全 TF32/FP16/BF16(2026-12-14)
+
+**问题**: 精度档此前只有 CUDA GEMM 实现(cublasEx: 输入转 16 位 + FP32 累加输出);
+VK/Metal 完全不读精度 —— `set_precision(FP16)` 在 VK 上静默无效。
+
+**机制**(VK 侧, 与 CUDA 数值对称): 四个 GEMM/卷积内核(gemm_tile / gemm / gemm_big /
+conv_tile)增加特化常量 `P`(0=F32, 1=FP16, 2=BF16, 3=TF32), 装载点对 a/b(或 x/w)按
+RN 量化后进 FP32 累加 —— 量化用纯位运算(f16 含指数重映射; bf16/tf32 为尾数 RN-even),
+不依赖 shaderFloat16 特性; P 特化后未选中分支整体消失。`gemm_dispatch`/conv 路由把
+`ctx.precision` 经第三个特化常量穿到管线缓存键(PipeKey 增加 c2, 桥接口加默认参数,
+既有调用点零改动)。AUTO 在 VK 上取 F32(量化档无 Tensor Core 收益, 不降精度;
+CUDA 的 AUTO=TF32)。朴素 conv 核与 CUDA 直接卷积核对称, 均不读精度档。
+
+**验证**: 新增 ztestkit 用例 `gemm_precision_modes` —— 参考值 = CPU 对量化后输入的
+FP32 matmul(量化器与着色器同式), VK 三档全部对拍通过(tf32 实测 ≤3e-5, fp16 ≤3e-4,
+bf16 ≤2e-3); CUDA 的 fp16/bf16 紧容差通过, tf32 容差取输入精度量级(Tensor Core 的
+输入舍入模式非公开契约); AUTO = 本后端最快档的逐位断言。**ALL GREEN 2020**。
+默认 F32 性能零回归(yolo 1.30→1.30, unet 1.75→1.74, unifp 5.88→5.90, 交错 9 轮),
+输出对参考值逐位不变 —— 死分支确实被特化折叠消除。
+VK 的量化档是数值档(无速度收益); 提速档需 coopmat/半精度存储管线, 未做。
+
+Metal 侧同款补全随后提交(Mac 实机验证)。

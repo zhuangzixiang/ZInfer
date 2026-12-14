@@ -23,6 +23,7 @@ layout(local_size_x = 32, local_size_y = 8) in;
 
 layout(constant_id = 0) const int TM_TB = 4;
 layout(constant_id = 1) const int TN = 4;
+layout(constant_id = 2) const int P = 0;   // 精度档: 0=F32, 1=FP16, 2=BF16, 3=TF32
 
 layout(binding = 0) readonly buffer A { float a[]; };
 layout(binding = 1) readonly buffer B { float b[]; };
@@ -53,6 +54,35 @@ shared vec4 sBv[2 * ASB];                    // b 块 [缓冲][k][列组]
 // 使每条 LDS.128 的 8 个相位各落在 8 个不同的 bank 组。
 int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
 
+// 精度档量化(与 CUDA 的 cublasEx 路径对称): 输入按 RN 舍入到目标格式, 累加保持
+// FP32。纯位运算, 不依赖 shaderFloat16 特性; P 特化后未选中的分支整体消失。
+// f16 段低于最小正规数(含次正规)冲洗为 0, 上溢为 inf(NaN 原样保留)—— 与
+// __float2half 的差别只在 |v| < 6e-5 的次正规段。
+float q_f16(float v) {
+    const uint x = floatBitsToUint(v);
+    const uint s = x & 0x80000000u;
+    const uint e = (x >> 23) & 0xFFu;
+    const uint m = x & 0x7FFFFFu;
+    if (e < 113u) return uintBitsToFloat(s);
+    if (e > 142u) return e == 255u ? v : uintBitsToFloat(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) t += 1u;
+    const uint h = ((e - 112u) << 10) | t;          // 进位自然并入指数
+    if (h >= 0x7C00u) return uintBitsToFloat(s | 0x7F800000u);
+    return uintBitsToFloat(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) {                             // 尾数 23→7 位, RN-even
+    uint x = floatBitsToUint(v);
+    x += 0x7FFFu + ((x >> 16) & 1u);
+    return uintBitsToFloat(x & 0xFFFF0000u);
+}
+float q_tf32(float v) {                             // 尾数 23→10 位, RN-even
+    uint x = floatBitsToUint(v);
+    x += 0x1FFFu + ((x >> 13) & 1u);
+    return uintBitsToFloat(x & 0xFFFFE000u);
+}
+#define ZNN_Q(v) (P == 1 ? q_f16(v) : (P == 2 ? q_bf16(v) : (P == 3 ? q_tf32(v) : (v))))
+
 // 把第 LI 步装进寄存器组 RL。a 槽: 行偏移 arow[i] + k(k 钳在末列, 越界处取 0);
 // b 槽: TB=0 取第 k 行第 bcol[i] 列, TB=1 取第 brow[i] 行第 k 列。
 #define ZNN_LOAD(LI, RL)                                                       \
@@ -60,11 +90,12 @@ int swz4(int g) { return (g & ~7) | ((g & 7) ^ (g >> 5)); }
         const int k0 = (LI) * BK;                                              \
         for (int i = 0; i < NAG; ++i) {                                        \
             const int k = min(k0 + ak[i], klast);                              \
-            RL[i] = k0 + ak[i] <= klast ? a[arow[i] + k] : 0.0;                \
+            RL[i] = k0 + ak[i] <= klast ? ZNN_Q(a[arow[i] + k]) : 0.0;         \
         }                                                                      \
         for (int i = 0; i < NBG; ++i) {                                        \
             const int k = min(k0 + bk[i], klast);                              \
-            RL[NAG + i] = TB == 0 ? b[k * pc.ldb + bcol[i]] : b[brow[i] + k];  \
+            RL[NAG + i] = TB == 0 ? ZNN_Q(b[k * pc.ldb + bcol[i]])             \
+                                  : ZNN_Q(b[brow[i] + k]);                     \
         }                                                                      \
     }
 

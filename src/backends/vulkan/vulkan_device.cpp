@@ -40,17 +40,17 @@ struct Pipeline {
 struct PipeKey {
     const uint32_t* code;
     size_t bytes;
-    uint32_t c0, c1;
+    uint32_t c0, c1, c2;
     uint32_t nbind;      // 存储缓冲绑定数(2..8; 0 视为 3, 兼容旧调用)
     bool operator==(const PipeKey& o) const {
         return code == o.code && bytes == o.bytes && c0 == o.c0 && c1 == o.c1
-               && nbind == o.nbind;
+               && c2 == o.c2 && nbind == o.nbind;
     }
 };
 struct PipeKeyHash {
     size_t operator()(const PipeKey& k) const {
         return std::hash<const void*>()(k.code) ^ (k.c0 * 31) ^ (k.c1 << 8)
-               ^ (k.nbind << 16);
+               ^ (k.c2 << 4) ^ (k.nbind << 16);
     }
 };
 } // namespace device
@@ -956,14 +956,15 @@ bool get_pipeline(PipeKey key, const size_t* push_sizes,   // [storage, push]
         vkDestroyDescriptorSetLayout(v->dev, dsl, nullptr);
         return false;
     }
-    static VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
-    static uint32_t spec_store[2];            // pData 缺失曾致驱动崩溃
+    static VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    static uint32_t spec_store[3];           // pData 缺失曾致驱动崩溃
     spec_store[0] = key.c0;
     spec_store[1] = key.c1;
+    spec_store[2] = key.c2;
     VkSpecializationInfo spi{};
-    spi.mapEntryCount = 2;
+    spi.mapEntryCount = 3;
     spi.pMapEntries = me;
-    spi.dataSize = 8;
+    spi.dataSize = 12;
     spi.pData = spec_store;
     VkComputePipelineCreateInfo cpi{};
     cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1087,14 +1088,15 @@ size_t shared_memory_bytes() { return st()->shared_bytes; }
 namespace device_bridge {
 
 void* get_pipeline(const void* code, size_t bytes, unsigned c0, unsigned c1,
-                   unsigned nbind) {
+                   unsigned nbind, unsigned c2) {
     static std::unordered_map<uint64_t, void*> bridge_cache;   // 指针+常量→管线
     const uint64_t key = (uint64_t)(uintptr_t)code ^ ((uint64_t)c0 << 40)
-                         ^ ((uint64_t)c1 << 48) ^ ((uint64_t)nbind << 56);
+                         ^ ((uint64_t)c1 << 48) ^ ((uint64_t)nbind << 56)
+                         ^ ((uint64_t)c2 << 36);
     auto it = bridge_cache.find(key);
     if (it != bridge_cache.end()) return it->second;
     device::Pipeline p;
-    if (!device::get_pipeline({(const uint32_t*)code, bytes, c0, c1, nbind},
+    if (!device::get_pipeline({(const uint32_t*)code, bytes, c0, c1, c2, nbind},
                               nullptr, &p)) {
         return nullptr;
     }

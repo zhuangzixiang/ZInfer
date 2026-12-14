@@ -72,10 +72,10 @@ void silu_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*
 struct VBuf { void* h; uint64_t off; };
 
 namespace device_bridge {
-// 管线获取: code/bytes 为 SPIR-V, c0/c1 为特化常量, nbind 为存储缓冲
-// 绑定数(默认 3); 成功返回不透明句柄
+// 管线获取: code/bytes 为 SPIR-V, c0/c1/c2 为特化常量(c2 = 精度档, 0=F32),
+// nbind 为存储缓冲绑定数(默认 3); 成功返回不透明句柄
 void* get_pipeline(const void* code, size_t bytes, unsigned c0, unsigned c1,
-                   unsigned nbind = 3);
+                   unsigned nbind = 3, unsigned c2 = 0);
 // 派发: 3 缓冲 + 推送常量 + 网格维度; true=成功
 bool dispatch(void* pipe, VBuf a, VBuf b, VBuf y,
               const void* push, size_t push_size,

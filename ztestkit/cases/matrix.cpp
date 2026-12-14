@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <cstring>
 
 using namespace znn;
 using ztestkit::back;
@@ -684,6 +685,58 @@ void cmp(const char* what, const Tensor& cpu, const Tensor& dev, float tol) {
                     cpu.data<float>()[wi], back(dev).data<float>()[wi]);
     }
     check(m <= tol, what);
+}
+
+// 精度档对称性: TF32/FP16/BF16 = 输入按 RN 量化 + FP32 累加输出。参考 = CPU 对
+// 量化后的输入做 FP32 matmul(量化器与着色器 q_f16/q_bf16/q_tf32 同式)—— 因此
+// 同一用例在 CUDA 与 Vulkan 上各自对拍各自的量化语义。AUTO 在无更快档位的
+// 后端上必须与 FP32 逐位相同。
+ZTK_CASE(gemm_precision_modes, false) {
+    if (ztk_dev == Device::CPU) return;              // CPU 参考内核不读精度档
+    auto quant = [](float v, int mode) {             // mode: 1=FP16, 2=BF16, 3=TF32
+        uint32_t x; std::memcpy(&x, &v, 4);
+        if (mode == 1) {
+            const uint32_t s = x & 0x80000000u, e = (x >> 23) & 0xFFu, m = x & 0x7FFFFFu;
+            if (e < 113u) return std::copysign(0.f, v);
+            if (e > 142u) return e == 255u ? v : std::copysign(std::numeric_limits<float>::infinity(), v);
+            uint32_t t = m >> 13;
+            if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) ++t;
+            const uint32_t h = ((e - 112u) << 10) | t;
+            if (h >= 0x7C00u) return std::copysign(std::numeric_limits<float>::infinity(), v);
+            const uint32_t bits = s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13);
+            float r; std::memcpy(&r, &bits, 4); return r;
+        }
+        const uint32_t keep = mode == 2 ? 16 : 13;   // BF16 / TF32: 尾数 RN-even
+        x += (1u << (keep - 1)) - 1 + ((x >> keep) & 1u);
+        x &= ~((1u << keep) - 1);
+        float r; std::memcpy(&r, &x, 4); return r;
+    };
+    struct Restore { Precision old = Runtime::precision(); ~Restore() { Runtime::set_precision(old); } } restore;
+    auto a = Tensor::randn({67, 53}, 6101), b = Tensor::randn({53, 41}, 6102),
+         w = Tensor::randn({41, 53}, 6103);
+    struct Mode { Precision p; int q; float tol; const char* name; } modes[] = {
+        // tf32 容差取输入精度量级(尾数 10 位 → 相对 ~1e-3): CUDA 的 TF32 输入舍入
+        // 由 Tensor Core 完成, 舍入模式非公开契约(VK 的显式 RN 实测过 3e-5);
+        // fp16/bf16 的输入由 cast 内核显式 RN 量化, 两后端都能对拍到紧容差
+        {Precision::TF32, 3, 5e-2f, "tf32"}, {Precision::FP16, 1, 3e-4f, "fp16"},
+        {Precision::BF16, 2, 2e-3f, "bf16"}};
+    for (const Mode& mode : modes) {
+        Tensor qa = a, qb = b, qw = w;               // CPU 上的量化副本
+        for (int64_t i = 0; i < a.numel(); ++i) qa.data<float>()[i] = quant(a.data<float>()[i], mode.q);
+        for (int64_t i = 0; i < b.numel(); ++i) qb.data<float>()[i] = quant(b.data<float>()[i], mode.q);
+        for (int64_t i = 0; i < w.numel(); ++i) qw.data<float>()[i] = quant(w.data<float>()[i], mode.q);
+        Runtime::set_precision(mode.p);
+        cmp((std::string("GEMM precision quantized inputs (") + mode.name + " matmul)").c_str(),
+            Tensor::matmul(qa, qb), back(Tensor::matmul(on(ztk_dev, a), on(ztk_dev, b))), mode.tol);
+        cmp((std::string("GEMM precision quantized inputs (") + mode.name + " linear)").c_str(),
+            Tensor::linear(qa, qw), back(Tensor::linear(on(ztk_dev, a), on(ztk_dev, w))), mode.tol);
+    }
+    // AUTO = 本后端最快档: CUDA=TF32(Tensor Core), 其余=FP32; 与之逐位相同
+    Runtime::set_precision(Precision::AUTO);
+    Tensor r_auto = back(Tensor::matmul(on(ztk_dev, a), on(ztk_dev, b)));
+    Runtime::set_precision(ztk_dev == Device::CUDA ? Precision::TF32 : Precision::FP32);
+    Tensor r_fast = back(Tensor::matmul(on(ztk_dev, a), on(ztk_dev, b)));
+    check(max_diff(r_auto, r_fast) == 0.f, "GEMM AUTO is bitwise the fastest tier");
 }
 
 // ============ L0: 张量/存储不变量(仅 CPU 设备跑一次) ============

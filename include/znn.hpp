@@ -40,13 +40,15 @@ namespace znn {
 // ---------------------------------------------------------------- Runtime
 // 运行时环境开关与查询
 
-// 计算精度配置(仅影响 GEMM 类算子: matmul/linear/conv2d/attention)
+// 计算精度配置(仅影响 GEMM 类算子: matmul/linear/conv2d/attention; 各后端对称实现)
 //   FP32: 纯 FP32(默认, 调试/对拍)
-//   TF32: Tensor Core 加速(与 FP32 范围相同, 尾数 19 位, Ampere+)
-//   FP16: 半精度 Tensor Core(输入转 FP16 计算, 累加与存储仍 FP32;
-//         尾数 10 位, 推理可直接用, 训练必须配 GradScaler 防梯度下溢)
-//   BF16: bfloat16 Tensor Core(输入转 BF16, FP32 累加/输出)
-//   AUTO: 最优可用(TF32 → FP32 兜底)
+//   TF32: 输入尾数舍入到 10 位, 范围不变; CUDA 走 Tensor Core, 其余后端为
+//         数值档(输入量化 + FP32 累加)
+//   FP16: 输入按 RN 转半精度(尾数 10 位), 累加与存储仍 FP32; 推理可直接用,
+//         训练必须配 GradScaler 防梯度下溢
+//   BF16: 输入转 bfloat16(尾数 7 位), FP32 累加/输出
+//   AUTO: 各后端自选最优 —— CUDA=TF32(Tensor Core), Vulkan/Metal=FP32
+//         (量化档在无 Tensor Core 的路径上无收益, AUTO 不降精度)
 enum class Precision : uint8_t { FP32 = 0, TF32, FP16, BF16, AUTO };
 
 struct CpuMemoryStats {
