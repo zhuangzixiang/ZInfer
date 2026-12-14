@@ -1171,3 +1171,16 @@ unet@128 8.24→**7.04**(1.17×), unifp@640 53.7→**41.1**(1.30×)。
 已知余量: unet 纯 graph 5.49 / unifp 纯 graph 38.4 —— 混合路由有 ~1.2ms 引擎
 切换代价(MPSGraph 与自定义核交错), "同帧引擎黏性"列为后续; unifp 剩余大头
 在逐元素链(融合=减字节)与带宽墙(~33ms)。
+
+**[M2 续] 逐算子画像(优化后, profile 模式 6 帧和/帧; 含逐核启动开销=上界)**:
+yolo(内和 2.94 ≈ E2E 2.90, 主机已隐藏): mps_gemm 0.77(228)+gemm 0.61(144)
++conv_columns 0.43(228)+elementwise 0.40(**435**)+conv_epilogue 0.22(378)
++stridedcopy 0.14 —— **343 个微内核 × ~8.6µs 调度地板, 无单一大头;
+再快只能减内核数(融合 epilogue/逐元素进卷积)或 batch 推理**。
+unet(E2E 7.04, 内和 6.23): mpsgraph_conv 2.46(66)+im2col 链 3.08
+(conv_columns 1.80+mps_gemm 1.10+stridedcopy 0.18, 264 卷积×3 内核)
++elementwise 0.43 —— 卷积占 88%, 其中混合路由双引擎交错是 7.04-vs-5.49 差额。
+unifp(E2E 41.1, 内和 33.76): mpsgraph_conv 10.3(90, 115µs/个=Apple 官方核在
+120GB/s 下的量级)+gemm 7.7(372)+逐元素族 6.3(elementwise 2.9+lngroup 2.5
++joincopy 0.9)+im2col 链 5.4+convfwd 1.3 —— 下一步排序: FP16 存储(带宽减半,
+墙 33→17)>逐元素融合>Winograd。
