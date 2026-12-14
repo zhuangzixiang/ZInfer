@@ -1694,13 +1694,21 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
     if(!out[0]->numel())return;
     const char* graphMode=std::getenv("ZNN_METAL_GRAPH");
-    if(graphMode && std::strcmp(graphMode,"0")!=0 && !Runtime::grad_enabled()
-        && x.is_contiguous() && w.is_contiguous()) {
-        const auto p=conv_pcm(x,w,*out[0],*o);
-        const device::GraphConvShape shape{p.n,p.c,p.h,p.w,p.o,p.kh,p.kw,p.ho,p.wo,
-            p.sh,p.sw,p.ph,p.pw,p.dh,p.dwd,p.g};
-        device::graph_conv(mbuf(x),mbuf(w),mbuf(*out[0]),shape,std::strcmp(graphMode,"chain")==0);
-        return;   // MPSGraph 实验路径: 不读精度档
+    // 默认路由([M1] 实测): 大输入(空间 > 128²)走 MPSGraph, 小输入走 im2col+MPS GEMM;
+    // 两路都不读精度档 → 非 F32 档留在 convtile(量化路径)。
+    // 显式 "0" = 退出该路由(同二进制对照), 其余非空值 = 强制启用(原实验开关语义)。
+    const bool f32_only = precision_code(ctx.precision) == 0;
+    const int64_t area = int64_t(x.size(2)) * int64_t(x.size(3));
+    const bool graph_default = !graphMode && f32_only && area > 16384;
+    if((graphMode && std::strcmp(graphMode,"0")!=0) || graph_default) {
+        if(!Runtime::grad_enabled() && x.is_contiguous() && w.is_contiguous()) {
+            const auto p=conv_pcm(x,w,*out[0],*o);
+            const device::GraphConvShape shape{p.n,p.c,p.h,p.w,p.o,p.kh,p.kw,p.ho,p.wo,
+                p.sh,p.sw,p.ph,p.pw,p.dh,p.dwd,p.g};
+            device::graph_conv(mbuf(x),mbuf(w),mbuf(*out[0]),shape,
+                               graphMode && std::strcmp(graphMode,"chain")==0);
+            return;   // MPSGraph: F32 档(默认路由)或显式实验开关
+        }
     }
     const ConvRoute route=conv_route(x,w,*out[0],*o);
     if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow){simd_conv(in,out,*o,false,false,route==ConvRoute::SimdNarrow);return;}
@@ -1713,7 +1721,9 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
         return;
     }
     const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
-    if((route==ConvRoute::Mps || (mps && std::strcmp(mps,"0")!=0)) && x.is_contiguous() && w.is_contiguous()
+    const bool mps_default = !mps && f32_only && area <= 16384;
+    if((route==ConvRoute::Mps || (mps && std::strcmp(mps,"0")!=0) || mps_default)
+       && x.is_contiguous() && w.is_contiguous()
        && x.size(1)/o->groups>1) {
         const int cg=int(x.size(1)/o->groups),og=int(w.size(0)/o->groups);
         const int K=cg*int(w.size(2)*w.size(3)),S=int(out[0]->size(2)*out[0]->size(3));
