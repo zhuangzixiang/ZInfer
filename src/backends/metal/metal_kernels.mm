@@ -1694,12 +1694,16 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
     if(!out[0]->numel())return;
     const char* graphMode=std::getenv("ZNN_METAL_GRAPH");
-    // 默认路由([M1] 实测): 大输入(空间 > 128²)走 MPSGraph, 小输入走 im2col+MPS GEMM;
+    // 默认路由([M1] 实测): 小输入且 im2col 列不膨胀(K < 1536, 空间 ≤ 128²)走
+    // im2col+MPS GEMM, 其余(大空间 / 深层大 K)走 MPSGraph —— im2col 物化 K×S,
+    // K 大或空间大时带宽吃不消(unifp@640 实测 55.6 vs graph 38.4)。
     // 两路都不读精度档 → 非 F32 档留在 convtile(量化路径)。
     // 显式 "0" = 退出该路由(同二进制对照), 其余非空值 = 强制启用(原实验开关语义)。
     const bool f32_only = precision_code(ctx.precision) == 0;
     const int64_t area = int64_t(x.size(2)) * int64_t(x.size(3));
-    const bool graph_default = !graphMode && f32_only && area > 16384;
+    const int64_t k_len = int64_t(x.size(1) / o->groups) * int64_t(w.size(2)) * int64_t(w.size(3));
+    const bool dense_mps = area <= 16384 && k_len < 1536;
+    const bool graph_default = !graphMode && f32_only && !dense_mps;
     if((graphMode && std::strcmp(graphMode,"0")!=0) || graph_default) {
         if(!Runtime::grad_enabled() && x.is_contiguous() && w.is_contiguous()) {
             const auto p=conv_pcm(x,w,*out[0],*o);
@@ -1721,7 +1725,7 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
         return;
     }
     const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
-    const bool mps_default = !mps && f32_only && area <= 16384;
+    const bool mps_default = !mps && f32_only && dense_mps;
     if((route==ConvRoute::Mps || (mps && std::strcmp(mps,"0")!=0) || mps_default)
        && x.is_contiguous() && w.is_contiguous()
        && x.size(1)/o->groups>1) {
