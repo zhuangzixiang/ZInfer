@@ -1122,3 +1122,20 @@ unet convtile 7.49(90%); unifp convtile 21.3(46%)+gemm 9.1(20%)+convtile_narrow 
 优先级: 内核先行(convtile 优化 / MPS 路线对照 ZNN_METAL_MPS*);
 重叠与分段提交等内核追平 VK 后再评估 —— 届时主机份额自然回升, 复现 VK-5 前夜的
 VK 形态再做才有意义。unifp 帧中 alloc-flush 可在内核轮顺带消(池预扩容)。
+
+**[M1 续] 既有实验路由 A/B(M4 10 核, 120GB/s; 同一 probe, 4 暖 11 轮中位, ms)**:
+
+| 路由 | yolo@128 | unet@128 | unifp@640 |
+|---|---:|---:|---:|
+| base(convtile 默认) | 4.21 | 8.24 | 53.71 |
+| MPS GEMM(ZNN_METAL_MPS) | 3.74 | 8.24 | 47.77 |
+| MPS conv=im2col+MPSGEMM | **2.66** | 5.84 | 55.62 |
+| MPSGraph conv | 4.43 | 5.49 | **38.41** |
+| SIMD-matrix 内核(simd_auto) | 3.76 | 7.69 | 51.15 |
+| hybrid | 3.69 | 6.87 | 46.49 |
+| graph+mps 组合 | 6.75 | **5.36** | **38.02** |
+
+结论: **无单一路由通吃, 但按形状选路即可全线 1.4-1.6×**(yolo→mps_conv,
+unet→graph+mps, unifp→graph), 零新内核; 自研 SIMD 核(simd_auto/hybrid)全面
+逊于 MPS 路由 → "自研追 MPS"性价比低。unifp 的 graph 38.4 已贴近带宽墙
+(VK 5.91 × 672/120 ≈ 33ms), 剩余靠减字节(逐元素融合)不靠 matmul。
