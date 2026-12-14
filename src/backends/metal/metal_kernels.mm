@@ -84,6 +84,7 @@ kernel void elementwise(device const float* a [[buffer(0)]],
 // 与 CUDA(cublasEx)/Vulkan(特化常量)数值对称 —— uniform 分支, 全组同向。
 const char* kMslGemm = R"MSL(
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 float q_f16(float v) {
@@ -121,31 +122,52 @@ kernel void gemm_small(device const float* a [[buffer(0)]],device const float* b
 kernel void gemm(device const float* a [[buffer(0)]],
                  device const float* b [[buffer(1)]],
                  device float* y [[buffer(2)]],
-                 constant const int* pc [[buffer(3)]], uint3 tpig [[thread_position_in_grid]], uint3 tpit [[thread_position_in_threadgroup]]) {
-    // 32x32 output tile, 16x16 threads, four accumulators per thread.
-    const int lr=int(tpit.y),lc=int(tpit.x);
+                 constant const int* pc [[buffer(8)]],   // dispatch_bufs 推送常量=缓冲 8
+                 uint2 group [[threadgroup_position_in_grid]],
+                 uint tid [[thread_index_in_threadgroup]],
+                 uint sg [[simdgroup_index_in_threadgroup]]) {
+    // 32x32 tile, 128 线程(4 SIMD 组), 每组 4 个硬件 8x8 矩阵累加(16x16 子块);
+    // K 步长 16, 组内存 Kx32 暂存(+1 步长防 bank 冲突), 尾部经组内存守卫写出。
     const int P=pc[7];
-    const int row=int(tpig.y)/16*32+lr,col=int(tpig.x)/16*32+lc;
-    threadgroup float aTile[32][17], bTile[16][33];
-    float acc00=0,acc01=0,acc10=0,acc11=0;
+    const int row=int(group.y)*32,col=int(group.x)*32;
+    const int mr=int(sg/2)*16,mc=int(sg%2)*16;
+    threadgroup float aa[32*17],bb[16*33];   // aa[m][k](步长 17), bb[k][n](步长 33)
+    auto c00=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    auto c01=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    auto c10=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    auto c11=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for(int base=0;base<pc[2];base+=16) {
-        int ka=base+lc,kb=base+lr;
-        for(int t=0;t<2;++t) {
-            int r=row+t*16,c=col+t*16;
-            aTile[lr+t*16][lc]=(r<pc[0] && ka<pc[2])?ZNN_Q(a[r*pc[3]+ka]):0.f;
-            bTile[lr][lc+t*16]=(c<pc[1] && kb<pc[2])?ZNN_Q(b[pc[6]?c*pc[4]+kb:kb*pc[4]+c]):0.f;
+        for(int z=int(tid);z<512;z+=128) {   // aa: m = z>>4, k 局部 = z&15
+            const int k=base+(z&15);
+            aa[(z>>4)*17+(z&15)]=(row+(z>>4)<pc[0]&&k<pc[2])
+                ?ZNN_Q(a[uint(row+(z>>4))*uint(pc[3])+uint(k)]):0.f;
+        }
+        for(int z=int(tid);z<512;z+=128) {   // bb: k 局部 = z>>5, n = z&31
+            const int k=base+(z>>5);
+            bb[(z>>5)*33+(z&31)]=(col+(z&31)<pc[1]&&k<pc[2])
+                ?ZNN_Q(pc[6]?b[uint(col+(z&31))*uint(pc[4])+uint(k)]
+                            :b[uint(k)*uint(pc[4])+uint(col+(z&31))]):0.f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for(int k=0;k<16;++k) {
-            float a0=aTile[lr][k],a1=aTile[lr+16][k],b0=bTile[k][lc],b1=bTile[k][lc+16];
-            acc00+=a0*b0;acc01+=a0*b1;acc10+=a1*b0;acc11+=a1*b1;
-        }
+        simdgroup_float8x8 a0,a1,a2,a3,b0,b1,b2,b3;
+        simdgroup_load(a0,aa+mr*17,17);simdgroup_load(a1,aa+(mr+8)*17,17);
+        simdgroup_load(a2,aa+mr*17+8,17);simdgroup_load(a3,aa+(mr+8)*17+8,17);
+        simdgroup_load(b0,bb+mc,33);simdgroup_load(b1,bb+mc+8,33);
+        simdgroup_load(b2,bb+8*33+mc,33);simdgroup_load(b3,bb+8*33+mc+8,33);
+        simdgroup_multiply_accumulate(c00,a0,b0,c00);simdgroup_multiply_accumulate(c01,a0,b1,c01);
+        simdgroup_multiply_accumulate(c10,a1,b0,c10);simdgroup_multiply_accumulate(c11,a1,b1,c11);
+        simdgroup_multiply_accumulate(c00,a2,b2,c00);simdgroup_multiply_accumulate(c01,a2,b3,c01);
+        simdgroup_multiply_accumulate(c10,a3,b2,c10);simdgroup_multiply_accumulate(c11,a3,b3,c11);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if(row<pc[0] && col<pc[1])y[row*pc[5]+col]=acc00;
-    if(row<pc[0] && col+16<pc[1])y[row*pc[5]+col+16]=acc01;
-    if(row+16<pc[0] && col<pc[1])y[(row+16)*pc[5]+col]=acc10;
-    if(row+16<pc[0] && col+16<pc[1])y[(row+16)*pc[5]+col+16]=acc11;
+    threadgroup float result[32*33];
+    simdgroup_store(c00,result+mr*33+mc,33);simdgroup_store(c01,result+mr*33+mc+8,33);
+    simdgroup_store(c10,result+(mr+8)*33+mc,33);simdgroup_store(c11,result+(mr+8)*33+mc+8,33);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(int z=int(tid);z<1024;z+=128) {
+        const int r=row+(z>>5),c=col+(z&31);
+        if(r<pc[0]&&c<pc[1])y[uint(r)*uint(pc[5])+uint(c)]=result[(z>>5)*33+(z&31)];
+    }
 }
 )MSL";
 
@@ -420,10 +442,13 @@ void gemm_run(const Tensor& a, const Tensor& b, Tensor& y,
     }
     if (!p) p = device::pipeline(kMslGemm, "gemm");
     // Output is a logical M x N matrix even when y is an NCHW tensor.
+    // 128 线程/组(4 SIMD 组), 每组 32x32 输出块 —— 硬件 8x8 矩阵累加。
+    // dispatch_bufs 走 dispatchThreads: grid 按线程数计(x = 块数×128)。
     const int pc[8] = {M, N, K, lda, ldb, N, tb, int(prec)};
-    device::dispatch(p, mbuf(a), mbuf(b), mbuf(y), pc, sizeof(pc),
-                     MTLSizeMake(rup((uint32_t)N, 32)/2, rup((uint32_t)M, 32)/2, 1),
-                     MTLSizeMake(16, 16, 1), nil);
+    const device::MBuf bufs[3] = {mbuf(a), mbuf(b), mbuf(y)};
+    device::dispatch_bufs(p, bufs, 3, pc, sizeof(pc),
+                          MTLSizeMake(rup((uint32_t)N, 32) * 128, rup((uint32_t)M, 32), 1),
+                          MTLSizeMake(128, 1, 1));
 }
 } // namespace
 
