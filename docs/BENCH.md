@@ -1088,3 +1088,37 @@ bf16 ≤2e-3); CUDA 的 fp16/bf16 紧容差通过, tf32 容差取输入精度量
 VK 的量化档是数值档(无速度收益); 提速档需 coopmat/半精度存储管线, 未做。
 
 Metal 侧同款补全随后提交(Mac 实机验证)。
+
+## [M1] Metal 实机基线与分段提交评判(2026-12-14)
+
+**环境**: Mac(T8132, macOS 27.0.1), Windows HEAD 6e0f306 经 `git archive` 拷贝同步
+(机器只做验证); build-metal = Ninja Release + ZNN_METAL=ON, oneDNN 3.13.4(dnnl-mac),
+libomp(brew)。**验证**: ztestkit **ALL GREEN 1353**(CPU+Metal 两后端), 其中
+`gemm_precision_modes` Metal 六项全过(tf32/fp16/bf16 × matmul/linear)—— [P5] Metal 闭环。
+
+**端到端**(probe_session, 每帧 Run+回读排空, 5 暖 15 轮取中位):
+
+| 模型 | Metal | VK(同口径) | CUDA(同口径) | Metal/VK |
+|---|---:|---:|---:|---:|
+| yolov8n@128 | 4.31 (4.18) | 1.29 | 1.70 | 3.3× |
+| unet@128 | 8.29 (8.26) | 1.74 | 1.04 | 4.8× |
+| unifp@640 | 53.27 (52.89) | 5.91 | 6.62 | 9.0× |
+
+**归因一: 主机 vs GPU(采样器)**。稳态长跑中 `sample` 取主线程栈分布:
+`waitUntilCompleted`(GPU 执行帧批)占 yolo **79.1%** / unet **90.0%** / unifp **96.1%**;
+其余为 Metal 命令编码(dispatch_bufs→AGX 驱动)+ znn 主机派发, 即 yolo 21%/unet 10%/unifp 4%。
+每帧 encode 数 yolo≈266 / unet≈137 / unifp≈348, 均低于批阈值 1024 → yolo/unet 每帧
+恰好 1 次帧尾 flush(回读触发), 段间本无空隙; unifp 另有帧中 alloc 路径触发的
+flush(3107 个 wait 样本中 1990 在 Run 内部深栈, 对应池扩容让路)。
+
+**归因二: 每算子 GPU 时间**(ZNN_METAL_PROFILE, 逐算子提交, GPU 计时含逐核启动开销=上界;
+与采样占比交叉验证一致): yolo convtile 4.29ms/帧(72%)+gemm 0.70+elementwise 0.43;
+unet convtile 7.49(90%); unifp convtile 21.3(46%)+gemm 9.1(20%)+convtile_narrow 4.1
++convfwd 2.8+lngroup 2.5。
+
+**评判: 分段提交/主机-GPU 重叠今日不是 Metal 的大头** —— 理论收益上限=主机份额
+(≤21%/10%/4%), 且 yolo/unet 单帧单 flush 无段可切; 真差距全在内核
+(convtile 为 VK 的 3-5×, gemm ~3×, 与 zbench Metal 276 vs VK 824 GF/s 一致)。
+优先级: 内核先行(convtile 优化 / MPS 路线对照 ZNN_METAL_MPS*);
+重叠与分段提交等内核追平 VK 后再评估 —— 届时主机份额自然回升, 复现 VK-5 前夜的
+VK 形态再做才有意义。unifp 帧中 alloc-flush 可在内核轮顺带消(池预扩容)。
