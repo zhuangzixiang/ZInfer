@@ -59,8 +59,8 @@ learn to fullfill my own infer framework
 | `ZNN_METAL_CONV` | 卷积路由策略：`auto`/`simd`/`simd_auto`/`hybrid`…（缺省按形状自动） |
 | `ZNN_METAL_DIRECT_CONV` | 关闭通道瓦片路径，强制直接卷积（深度卷积/小组数） |
 | `ZNN_METAL_NARROW_OFF` | 关闭窄输出（每组输出通道 = 8）专用核 |
-| `ZNN_METAL_GRAPH` | 推理态启用 MPSGraph 图执行（连续张量） |
-| `ZNN_METAL_MPS` | GEMM 走 MPSMatrixKernel |
-| `ZNN_METAL_MPS_CONV` | 卷积走 MPSGraph 原生卷积 |
+| `ZNN_METAL_GRAPH` | MPSGraph 卷积：**默认按形状路由**(大空间/深层大 K)，`0` 退回自定义核（对照） |
+| `ZNN_METAL_MPS` | GEMM 走 MPSMatrixKernel（实验， 默认关） |
+| `ZNN_METAL_MPS_CONV` | im2col+MPS GEMM 卷积：**默认按形状路由**(小输入且 K<1536)，`0` 退回（对照） |
 | `ZNN_METAL_POOL_MB` | Metal 缓冲池预算（MB，默认 256） |
 | `ZNN_METAL_EAGER` | 逐算子 flush（对拍/调试） |

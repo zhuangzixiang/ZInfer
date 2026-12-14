@@ -1139,3 +1139,35 @@ VK 形态再做才有意义。unifp 帧中 alloc-flush 可在内核轮顺带消(
 unet→graph+mps, unifp→graph), 零新内核; 自研 SIMD 核(simd_auto/hybrid)全面
 逊于 MPS 路由 → "自研追 MPS"性价比低。unifp 的 graph 38.4 已贴近带宽墙
 (VK 5.91 × 672/120 ≈ 33ms), 剩余靠减字节(逐元素融合)不靠 matmul。
+
+## [M2] Metal MT-1 路由转正 + MT-2 gemm simdgroup 化(2026-12-14)
+
+**MT-1**(839bfe2+d50ea99): conv 默认路由策略化 —— `dense_mps`(空间 ≤ 128² 且
+im2col 列 K < 1536) 走 im2col+MPS GEMM, 其余(大空间/深层大 K)走 MPSGraph;
+仅 F32 档(量化路径留 convtile), 显式 `ZNN_METAL_GRAPH=0 / ZNN_METAL_MPS_CONV=0`
+退回自定义核做同二进制对照。ztestkit 1353 ALL GREEN。
+
+**MT-2**(2d3397d): `gemm` 内核重写 —— 32×32 块 × 128 线程(4 SIMD 组), 每组 4 个
+硬件 8×8 simdgroup 矩阵累加(16×16 子块), K 步长 16, 组内存 [m][k]/[k][n] 暂存
+(+1 步长), 替换标量 2×2 FMA 版本; 派发改 dispatch_bufs(推送常量=缓冲 8,
+grid 按线程计 x=块数×128)。两个调试教训: simdgroup a 矩阵必须按 m 行装载
+(A 暂存 [m][k]); dispatch_bufs 的推送常量在缓冲 8 不是 3(独立 Metal 台架定位,
+工具 %TEMP%\znntest\mm.m/mmbench.m)。
+
+**内核级 A/B**(同台架每迭代 commit+wait, M4):
+
+| 形状 | 旧核 | 新核 | 加速 |
+|---|---:|---:|---:|
+| 512³ | 141.7 GF/s | 468.5 | 3.3× |
+| 1024³ | 278.1 | **1276.0** | 4.6× |
+| 400³ | 192.2 | 408.9 | 2.1× |
+| 256×512×256 | 151.5 | 267.4 | 1.8× |
+
+1024³ 达 M4 FP32 峰值(4.3TF/s)的 **30%**(旧核 6.5%)。注意 zbench 的 Metal 列
+对异步编码只测了主机时间(ms_of 仅 CUDA 同步), 历史值与今日值均不可作数。
+
+**端到端**(交错多轮中位): yolo@128 4.21→**2.90**(best 2.77, 1.45×),
+unet@128 8.24→**7.04**(1.17×), unifp@640 53.7→**41.1**(1.30×)。
+已知余量: unet 纯 graph 5.49 / unifp 纯 graph 38.4 —— 混合路由有 ~1.2ms 引擎
+切换代价(MPSGraph 与自定义核交错), "同帧引擎黏性"列为后续; unifp 剩余大头
+在逐元素链(融合=减字节)与带宽墙(~33ms)。
