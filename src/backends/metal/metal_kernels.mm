@@ -80,19 +80,37 @@ kernel void elementwise(device const float* a [[buffer(0)]],
 
 // MSL: GEMM 行主序 C[M,N]=A×op(B); TB=1 时 B 为 [N,K](× w^T)
 // 8x8 threadgroup 分块, threadgroup memory 缓冲
+// pc[7] = 精度档(0=F32, 1=FP16, 2=BF16, 3=TF32): 输入按 RN 量化后进 FP32 累加,
+// 与 CUDA(cublasEx)/Vulkan(特化常量)数值对称 —— uniform 分支, 全组同向。
 const char* kMslGemm = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
+
+float q_f16(float v) {
+    const uint x = as_type<uint>(v);
+    const uint s = x & 0x80000000u, e = (x >> 23) & 0xFFu, m = x & 0x7FFFFFu;
+    if (e < 113u) return as_type<float>(s);
+    if (e > 142u) return e == 255u ? v : as_type<float>(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) ++t;
+    const uint h = ((e - 112u) << 10) | t;
+    if (h >= 0x7C00u) return as_type<float>(s | 0x7F800000u);
+    return as_type<float>(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) { uint x = as_type<uint>(v); x += 0x7FFFu + ((x >> 16) & 1u); return as_type<float>(x & 0xFFFF0000u); }
+float q_tf32(float v) { uint x = as_type<uint>(v); x += 0x1FFFu + ((x >> 13) & 1u); return as_type<float>(x & 0xFFFFE000u); }
+#define ZNN_Q(v) (P == 1 ? q_f16(v) : (P == 2 ? q_bf16(v) : (P == 3 ? q_tf32(v) : (v))))
 
 kernel void gemm_small(device const float* a [[buffer(0)]],device const float* b [[buffer(1)]],
  device float* y [[buffer(2)]],constant const int* pc [[buffer(3)]],
  uint2 gid [[thread_position_in_grid]],uint2 tid [[thread_position_in_threadgroup]]) {
  int row=int(gid.y),col=int(gid.x),lr=int(tid.y),lc=int(tid.x);
+ const int P=pc[7];
  threadgroup float aa[16][17],bb[16][17];float acc=0;
  for(int base=0;base<pc[2];base+=16) {
    int ka=base+lc,kb=base+lr;
-   aa[lr][lc]=(row<pc[0]&&ka<pc[2])?a[row*pc[3]+ka]:0.f;
-   bb[lr][lc]=(col<pc[1]&&kb<pc[2])?b[pc[6]?col*pc[4]+kb:kb*pc[4]+col]:0.f;
+   aa[lr][lc]=(row<pc[0]&&ka<pc[2])?ZNN_Q(a[row*pc[3]+ka]):0.f;
+   bb[lr][lc]=(col<pc[1]&&kb<pc[2])?ZNN_Q(b[pc[6]?col*pc[4]+kb:kb*pc[4]+col]):0.f;
    threadgroup_barrier(mem_flags::mem_threadgroup);
    for(int k=0;k<16;++k)acc+=aa[lr][k]*bb[k][lc];
    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -106,6 +124,7 @@ kernel void gemm(device const float* a [[buffer(0)]],
                  constant const int* pc [[buffer(3)]], uint3 tpig [[thread_position_in_grid]], uint3 tpit [[thread_position_in_threadgroup]]) {
     // 32x32 output tile, 16x16 threads, four accumulators per thread.
     const int lr=int(tpit.y),lc=int(tpit.x);
+    const int P=pc[7];
     const int row=int(tpig.y)/16*32+lr,col=int(tpig.x)/16*32+lc;
     threadgroup float aTile[32][17], bTile[16][33];
     float acc00=0,acc01=0,acc10=0,acc11=0;
@@ -113,8 +132,8 @@ kernel void gemm(device const float* a [[buffer(0)]],
         int ka=base+lc,kb=base+lr;
         for(int t=0;t<2;++t) {
             int r=row+t*16,c=col+t*16;
-            aTile[lr+t*16][lc]=(r<pc[0] && ka<pc[2])?a[r*pc[3]+ka]:0.f;
-            bTile[lr][lc+t*16]=(c<pc[1] && kb<pc[2])?b[pc[6]?c*pc[4]+kb:kb*pc[4]+c]:0.f;
+            aTile[lr+t*16][lc]=(r<pc[0] && ka<pc[2])?ZNN_Q(a[r*pc[3]+ka]):0.f;
+            bTile[lr][lc+t*16]=(c<pc[1] && kb<pc[2])?ZNN_Q(b[pc[6]?c*pc[4]+kb:kb*pc[4]+c]):0.f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(int k=0;k<16;++k) {
@@ -377,42 +396,48 @@ void silu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const
 
 // ---- GEMM / linear ----
 namespace {
+// 精度档 → 内核代码(与 Vulkan 的 precision_code 同映射; AUTO 在 Metal 上无
+// 更快档位, 取 F32)
+unsigned precision_code(Precision p) {
+    return p == Precision::FP16 ? 1u : p == Precision::BF16 ? 2u
+         : p == Precision::TF32 ? 3u : 0u;
+}
 void gemm_run(const Tensor& a, const Tensor& b, Tensor& y,
-              int M, int N, int K, int lda, int ldb, int tb) {
+              int M, int N, int K, int lda, int ldb, int tb, unsigned prec) {
     if(const char* enabled=std::getenv("ZNN_METAL_MPS")) {
         if(std::strcmp(enabled,"0")!=0 && M>0 && N>0 && K>0) {
             device::mps_gemm(mbuf(a),mbuf(b),mbuf(y),M,N,K,lda,ldb,N,tb!=0);
-            return;
+            return;   // MPS 实验路径: FP32 矩阵核, 不读精度档
         }
     }
     static id<MTLComputePipelineState> p = nil,small=nil;
     if(M<16 || N<16) {
         if(!small)small=device::pipeline(kMslGemm,"gemm_small");
-        const int pc[7]={M,N,K,lda,ldb,N,tb};
+        const int pc[8]={M,N,K,lda,ldb,N,tb,int(prec)};
         device::dispatch(small,mbuf(a),mbuf(b),mbuf(y),pc,sizeof(pc),
             MTLSizeMake(rup(N,16),rup(M,16),1),MTLSizeMake(16,16,1),nil);
         return;
     }
     if (!p) p = device::pipeline(kMslGemm, "gemm");
     // Output is a logical M x N matrix even when y is an NCHW tensor.
-    const int pc[7] = {M, N, K, lda, ldb, N, tb};
+    const int pc[8] = {M, N, K, lda, ldb, N, tb, int(prec)};
     device::dispatch(p, mbuf(a), mbuf(b), mbuf(y), pc, sizeof(pc),
                      MTLSizeMake(rup((uint32_t)N, 32)/2, rup((uint32_t)M, 32)/2, 1),
                      MTLSizeMake(16, 16, 1), nil);
 }
 } // namespace
 
-void matmul_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void*) {
+void matmul_metal(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out, const void*) {
     const Tensor& a = *in[0];
     const Tensor& b = *in[1];
     Tensor& y = *out[0];
     require(a.is_contiguous() && b.is_contiguous() && y.is_contiguous(),
             "matmul needs contiguous");
     gemm_run(a, b, y, (int)a.size(0), (int)b.size(1), (int)a.size(1),
-             (int)a.size(1), (int)b.size(1), 0);
+             (int)a.size(1), (int)b.size(1), 0, precision_code(ctx.precision));
 }
 
-void linear_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+void linear_metal(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   const void*) {
     const Tensor& x = *in[0];
     const Tensor& w = *in[1];
@@ -420,7 +445,7 @@ void linear_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     require(x.is_contiguous() && w.is_contiguous() && y.is_contiguous(),
             "linear needs contiguous");
     gemm_run(x, w, y, (int)x.size(0), (int)w.size(0), (int)x.size(1),
-             (int)x.size(1), (int)w.size(1), 1);
+             (int)x.size(1), (int)w.size(1), 1, precision_code(ctx.precision));
     if (in.size() > 2 && in[2]) {
         // Native Metal broadcast add into the existing output; no host fallback.
         const Tensor* args[2] = {&y, in[2]};
@@ -972,14 +997,33 @@ kernel void msekernel(device const float* p [[buffer(0)]],
 )MSL";
 
 // ---- MSL: conv2d fwd/dw/dx + 池化 4 路(max/avg × fwd/grad CAS) ----
+// ConvPc.prec = 精度档(0=F32, 1=FP16, 2=BF16, 3=TF32): convtile 系装载点按 RN
+// 量化输入, FP32 累加 —— 与 CUDA/Vulkan 对称(uniform 分支)。朴素核 convfwd/
+// convdw 与 CUDA 直接卷积核同级, 不读精度档。
 const char* kMslConv = R"MSL(
 #include <metal_stdlib>
+using namespace metal;
+
+float q_f16(float v) {
+    const uint x = as_type<uint>(v);
+    const uint s = x & 0x80000000u, e = (x >> 23) & 0xFFu, m = x & 0x7FFFFFu;
+    if (e < 113u) return as_type<float>(s);
+    if (e > 142u) return e == 255u ? v : as_type<float>(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) ++t;
+    const uint h = ((e - 112u) << 10) | t;
+    if (h >= 0x7C00u) return as_type<float>(s | 0x7F800000u);
+    return as_type<float>(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) { uint x = as_type<uint>(v); x += 0x7FFFu + ((x >> 16) & 1u); return as_type<float>(x & 0xFFFF0000u); }
+float q_tf32(float v) { uint x = as_type<uint>(v); x += 0x1FFFu + ((x >> 13) & 1u); return as_type<float>(x & 0xFFFFE000u); }
+#define ZNN_Q(v) (P == 1 ? q_f16(v) : (P == 2 ? q_bf16(v) : (P == 3 ? q_tf32(v) : (v))))
 using namespace metal;
 
 #define CV pc[0],pc[1],pc[2],pc[3],pc[4],pc[5],pc[6],pc[7],pc[8], \
           pc[9],pc[10],pc[11],pc[12],pc[13],pc[14],pc[15],pc[16]
 
-struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; };
+struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; };
 
 kernel void convfwd(device const float* x [[buffer(0)]],
                     device const float* wt [[buffer(1)]],
@@ -1032,17 +1076,18 @@ kernel void convtile_narrow(device const float* x [[buffer(0)]],device const flo
  uint3 gid [[thread_position_in_grid]],uint3 tid [[thread_position_in_threadgroup]]) {
  int lr=int(tid.y),lc=int(tid.x),row=int(gid.y),col=int(gid.x)/16*32+lc;
  int batch=int(gid.z)/pc.g,grp=int(gid.z)%pc.g;
+ const int P=pc.prec;
  int cg=pc.c/pc.g,og=pc.o/pc.g,S=pc.ho*pc.wo,K=cg*pc.kh*pc.kw;
  threadgroup float a[8][17],b[16][33];float acc0=0,acc1=0;
  for(int k=0;k<K;k+=16) {
-   int ka=k+lc;a[lr][lc]=(row<og&&ka<K)?wt[(grp*og+row)*K+ka]:0.f;
+   int ka=k+lc;a[lr][lc]=(row<og&&ka<K)?ZNN_Q(wt[(grp*og+row)*K+ka]):0.f;
    for(int kr=0;kr<2;++kr)for(int kc=0;kc<2;++kc) {
      int kb=k+lr+8*kr,cc=col+16*kc;float v=0;
      if(kb<K&&cc<S) {
        int ic=grp*cg+kb/(pc.kh*pc.kw),rem=kb%(pc.kh*pc.kw);
        int ih=(cc/pc.wo)*pc.sh-pc.ph+(rem/pc.kw)*pc.dh;
        int iw=(cc%pc.wo)*pc.sw-pc.pw+(rem%pc.kw)*pc.dw;
-       if(ih>=0&&ih<pc.h&&iw>=0&&iw<pc.w)v=x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw];
+       if(ih>=0&&ih<pc.h&&iw>=0&&iw<pc.w)v=ZNN_Q(x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw]);
      }
      b[lr+kr*8][lc+kc*16]=v;
    }
@@ -1060,6 +1105,7 @@ kernel void convtile(device const float* x [[buffer(0)]],
  constant const ConvPc& pc [[buffer(8)]],
  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) {
  int lr=int(tid.y),lc=int(tid.x);
+ const int P=pc.prec;
  int col=int(gid.x)/16*32+lc,row=int(gid.y)/16*32+lr;
  int batch=int(gid.z)/pc.g,grp=int(gid.z)%pc.g;
  int cg=pc.c/pc.g,og=pc.o/pc.g,spatial=pc.ho*pc.wo,K=cg*pc.kh*pc.kw;
@@ -1069,13 +1115,13 @@ kernel void convtile(device const float* x [[buffer(0)]],
    int ka=k+lc,kb=k+lr;
    for(int t=0;t<2;++t) {
      int rr=row+t*16,cc=col+t*16;
-     a[lr+t*16][lc]=(rr<og && ka<K)?wt[(grp*og+rr)*K+ka]:0.f;
+     a[lr+t*16][lc]=(rr<og && ka<K)?ZNN_Q(wt[(grp*og+rr)*K+ka]):0.f;
      float v=0;
      if(cc<spatial && kb<K) {
        int ic=grp*cg+kb/(pc.kh*pc.kw),rem=kb%(pc.kh*pc.kw);
        int ih=(cc/pc.wo)*pc.sh-pc.ph+(rem/pc.kw)*pc.dh;
        int iw=(cc%pc.wo)*pc.sw-pc.pw+(rem%pc.kw)*pc.dw;
-       if(ih>=0 && ih<pc.h && iw>=0 && iw<pc.w)v=x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw];
+       if(ih>=0 && ih<pc.h && iw>=0 && iw<pc.w)v=ZNN_Q(x[((batch*pc.c+ic)*pc.h+ih)*pc.w+iw]);
      }
      b[lr][lc+t*16]=v;
    }
@@ -1578,16 +1624,17 @@ namespace {
 struct ConvPcM {
     int32_t n, c, h, w, o, kh, kw, ho, wo;
     int32_t sh, sw, ph, pw, dh, dwd, g;
+    int32_t prec;      // 精度档(0=F32, 1=FP16, 2=BF16, 3=TF32), convtile 系内核读
 };
 ConvPcM conv_pcm(const Tensor& x, const Tensor& wt, const Tensor& y,
-                 const Conv2dOptions& o) {
+                 const Conv2dOptions& o, int32_t prec = 0) {
     return ConvPcM{(int32_t)x.size(0), (int32_t)x.size(1), (int32_t)x.size(2),
                    (int32_t)x.size(3), (int32_t)wt.size(0), (int32_t)wt.size(2),
                    (int32_t)wt.size(3), (int32_t)y.size(2), (int32_t)y.size(3),
                    (int32_t)o.stride[0], (int32_t)o.stride[1],
                    (int32_t)o.pad[0], (int32_t)o.pad[1],
                    (int32_t)o.dilation[0], (int32_t)o.dilation[1],
-                   (int32_t)o.groups};
+                   (int32_t)o.groups, prec};
 }
 } // namespace
 
@@ -1641,7 +1688,7 @@ void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,b
 }
 
 // 纯卷积主体(2 入; 图模式/路由/回退), 供 conv2d_metal 尾声路径复用
-static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
@@ -1653,7 +1700,7 @@ static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tens
         const device::GraphConvShape shape{p.n,p.c,p.h,p.w,p.o,p.kh,p.kw,p.ho,p.wo,
             p.sh,p.sw,p.ph,p.pw,p.dh,p.dwd,p.g};
         device::graph_conv(mbuf(x),mbuf(w),mbuf(*out[0]),shape,std::strcmp(graphMode,"chain")==0);
-        return;
+        return;   // MPSGraph 实验路径: 不读精度档
     }
     const ConvRoute route=conv_route(x,w,*out[0],*o);
     if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow){simd_conv(in,out,*o,false,false,route==ConvRoute::SimdNarrow);return;}
@@ -1661,7 +1708,8 @@ static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tens
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
         const int spatial=int(x.size(2)*x.size(3));
-        gemm_run(w,x,*out[0],int(w.size(0)),spatial,int(x.size(1)),int(x.size(1)),spatial,0);
+        gemm_run(w,x,*out[0],int(w.size(0)),spatial,int(x.size(1)),int(x.size(1)),spatial,0,
+                 precision_code(ctx.precision));
         return;
     }
     const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
@@ -1696,10 +1744,11 @@ static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tens
     }
     // Depthwise/small groups retain direct convolution: channel tiling wastes lanes there.
     if(w.size(0)/o->groups>=8 && !std::getenv("ZNN_METAL_DIRECT_CONV")) {
+        const int32_t prec = int32_t(precision_code(ctx.precision));
         if(w.size(0)/o->groups==8 && !std::getenv("ZNN_METAL_NARROW_OFF")) {
             static id<MTLComputePipelineState> narrow=nil;
             if(!narrow)narrow=device::pipeline(kMslConv,"convtile_narrow");
-            ConvPcM pc=conv_pcm(x,w,*out[0],*o);
+            ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec);
             const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
             device::dispatch_bufs(narrow,bufs,4,&pc,sizeof(pc),
                 MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,8),pc.n*pc.g),MTLSizeMake(16,8,1));
@@ -1707,7 +1756,7 @@ static void conv2d_metal_plain(KernelContext&, Span<const Tensor*> in, Span<Tens
         }
         static id<MTLComputePipelineState> tile=nil;
         if(!tile)tile=device::pipeline(kMslConv,"convtile");
-        ConvPcM pc=conv_pcm(x,w,*out[0],*o);
+        ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec);
         const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
         device::dispatch_bufs(tile,bufs,4,&pc,sizeof(pc),
             MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,32)/2,pc.n*pc.g),MTLSizeMake(16,16,1));
