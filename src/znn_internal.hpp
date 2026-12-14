@@ -19,9 +19,6 @@ namespace znn {
 
 struct TensorTape;   // 见 autograd.hpp —— 归属本张量的计算记录
 
-// 未实现占位: 骨架阶段统一抛出, 待逐项填充真实逻辑
-#define ZNN_TODO() throw std::runtime_error(std::string("znn: TODO ") + __func__)
-
 // ============================================================ 设备内存
 
 // 引用计数设备缓冲; Tensor::Impl 以 offset+stride 视图化共享同一 Storage

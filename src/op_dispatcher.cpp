@@ -1,4 +1,4 @@
-// op_dispatcher.cpp — 派发器实现(索引构建为结构性实现, 派发链为占位)
+// op_dispatcher.cpp — 派发器: 算子注册索引 + 派发链(内核槽位/预打包路径/CPU 布局直传/透明降级)
 #include "op_dispatcher.hpp"
 #include "autograd.hpp"
 #include "backend_slots.hpp"

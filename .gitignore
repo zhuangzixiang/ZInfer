@@ -34,3 +34,8 @@
 build*/
 data/
 third_party/
+
+# 工作区杂项(系统/工具生成)
+.DS_Store
+__pycache__/
+nul
