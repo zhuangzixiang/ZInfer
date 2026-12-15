@@ -1048,7 +1048,14 @@ using namespace metal;
 #define CV pc[0],pc[1],pc[2],pc[3],pc[4],pc[5],pc[6],pc[7],pc[8], \
           pc[9],pc[10],pc[11],pc[12],pc[13],pc[14],pc[15],pc[16]
 
-struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; };
+struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; int bias,act; };
+// 卷积核内尾声: 偏置 + 激活(0 无 / 1 relu / 2 silu) —— conv2d 契约兑现
+float conv_ep(float v,constant const ConvPc& pc,device const float* bias,int oc) {
+    if(pc.bias)v+=bias[oc];
+    if(pc.act==1)return v>0.f?v:0.f;
+    if(pc.act==2)return v/(1.f+exp(-v));
+    return v;
+}
 
 kernel void convfwd(device const float* x [[buffer(0)]],
                     device const float* wt [[buffer(1)]],
@@ -1097,7 +1104,8 @@ kernel void conv_columns(device const float* x [[buffer(0)]],device float* col [
 }
 
 kernel void convtile_narrow(device const float* x [[buffer(0)]],device const float* wt [[buffer(1)]],
- device float* y [[buffer(3)]],constant const ConvPc& pc [[buffer(8)]],
+ device const float* bias [[buffer(2)]],device float* y [[buffer(3)]],
+ constant const ConvPc& pc [[buffer(8)]],
  uint3 gid [[thread_position_in_grid]],uint3 tid [[thread_position_in_threadgroup]]) {
  int lr=int(tid.y),lc=int(tid.x),row=int(gid.y),col=int(gid.x)/16*32+lc;
  int batch=int(gid.z)/pc.g,grp=int(gid.z)%pc.g;
@@ -1121,12 +1129,27 @@ kernel void convtile_narrow(device const float* x [[buffer(0)]],device const flo
    threadgroup_barrier(mem_flags::mem_threadgroup);
  }
  int base=(batch*pc.o+grp*og+row)*S+col;
- if(row<og&&col<S)y[base]=acc0;
- if(row<og&&col+16<S)y[base+16]=acc1;
+ if(row<og&&col<S)y[base]=conv_ep(acc0,pc,bias,grp*og+row);
+ if(row<og&&col+16<S)y[base+16]=conv_ep(acc1,pc,bias,grp*og+row);
+}
+
+// im2col+MPS GEMM 路由的散射回写: 紧凑瓦 [og,count] → y(行主, 步长 S),
+// 偏置+激活并入 —— 该路由对 conv2d 契约的核内兑现(原为独立 epilogue 核)。
+// p[0]=og·count p[1]=count p[2]=S p[3]=bias 基(=g·og) p[4]=有偏置 p[5]=激活码
+kernel void conv_scatter(device const float* src [[buffer(0)]],device float* y [[buffer(1)]],
+ device const float* bias [[buffer(2)]],constant const int* p [[buffer(8)]],
+ uint i [[thread_position_in_grid]]) {
+ if(i>=uint(p[0]))return;
+ const int oc=int(i)/p[1],c=int(i)%p[1];
+ float v=src[i]+(p[4]?bias[p[3]+oc]:0.f);
+ if(p[5]==1)v=v>0.f?v:0.f;
+ else if(p[5]==2)v=v/(1.f+exp(-v));
+ y[uint(oc)*uint(p[2])+uint(c)]=v;
 }
 
 kernel void convtile(device const float* x [[buffer(0)]],
- device const float* wt [[buffer(1)]], device float* y [[buffer(3)]],
+ device const float* wt [[buffer(1)]], device const float* bias [[buffer(2)]],
+ device float* y [[buffer(3)]],
  constant const ConvPc& pc [[buffer(8)]],
  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]]) {
  int lr=int(tid.y),lc=int(tid.x);
@@ -1158,10 +1181,10 @@ kernel void convtile(device const float* x [[buffer(0)]],
    threadgroup_barrier(mem_flags::mem_threadgroup);
  }
  int base=(batch*pc.o+grp*og+row)*spatial+col;
- if(row<og && col<spatial)y[base]=acc00;
- if(row<og && col+16<spatial)y[base+16]=acc01;
- if(row+16<og && col<spatial)y[base+16*spatial]=acc10;
- if(row+16<og && col+16<spatial)y[base+16*spatial+16]=acc11;
+ if(row<og && col<spatial)y[base]=conv_ep(acc00,pc,bias,grp*og+row);
+ if(row<og && col+16<spatial)y[base+16]=conv_ep(acc01,pc,bias,grp*og+row);
+ if(row+16<og && col<spatial)y[base+16*spatial]=conv_ep(acc10,pc,bias,grp*og+16+row);
+ if(row+16<og && col+16<spatial)y[base+16*spatial+16]=conv_ep(acc11,pc,bias,grp*og+16+row);
 }
 
 kernel void convdw(device const float* x [[buffer(0)]],
@@ -1650,16 +1673,19 @@ struct ConvPcM {
     int32_t n, c, h, w, o, kh, kw, ho, wo;
     int32_t sh, sw, ph, pw, dh, dwd, g;
     int32_t prec;      // 精度档(0=F32, 1=FP16, 2=BF16, 3=TF32), convtile 系内核读
+    int32_t bias = 0, act = 0;   // 核内尾声(与着色器 ConvPc 同构)
 };
 ConvPcM conv_pcm(const Tensor& x, const Tensor& wt, const Tensor& y,
-                 const Conv2dOptions& o, int32_t prec = 0) {
-    return ConvPcM{(int32_t)x.size(0), (int32_t)x.size(1), (int32_t)x.size(2),
+                 const Conv2dOptions& o, int32_t prec = 0, int has_bias = 0,
+                 int act = 0) {
+    ConvPcM pc{(int32_t)x.size(0), (int32_t)x.size(1), (int32_t)x.size(2),
                    (int32_t)x.size(3), (int32_t)wt.size(0), (int32_t)wt.size(2),
                    (int32_t)wt.size(3), (int32_t)y.size(2), (int32_t)y.size(3),
                    (int32_t)o.stride[0], (int32_t)o.stride[1],
                    (int32_t)o.pad[0], (int32_t)o.pad[1],
                    (int32_t)o.dilation[0], (int32_t)o.dilation[1],
-                   (int32_t)o.groups, prec};
+                   (int32_t)o.groups, prec, has_bias, act};
+    return pc;
 }
 } // namespace
 
@@ -1713,17 +1739,20 @@ void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,b
 }
 
 // 纯卷积主体(2 入; 图模式/路由/回退), 供 conv2d_metal 尾声路径复用
-static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
+// 返回 true = 偏置/激活已核内处理(convtile/图/散射路径), 包装层免尾声。
+static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const Tensor& x=*in[0]; const Tensor& w=*in[1];
-    if(!out[0]->numel())return;
+    const Tensor* bias=in.size()>2?in[2]:nullptr;
+    const int act=int(o->activation);
+    if(!out[0]->numel())return true;
     const char* graphMode=std::getenv("ZNN_METAL_GRAPH");
     // 默认路由([M1] 实测): 小输入且 im2col 列不膨胀(K < 1536, 空间 ≤ 128²)走
     // im2col+MPS GEMM, 其余(大空间 / 深层大 K)走 MPSGraph —— im2col 物化 K×S,
     // K 大或空间大时带宽吃不消(unifp@640 实测 55.6 vs graph 38.4)。
-    // 两路都不读精度档 → 非 F32 档留在 convtile(量化路径)。
     // 显式 "0" = 退出该路由(同二进制对照), 其余非空值 = 强制启用(原实验开关语义)。
+    // 非 F32 档留在 convtile(量化路径) —— 两 MPS 路由不读精度档。
     const bool f32_only = precision_code(ctx.precision) == 0;
     const int64_t area = int64_t(x.size(2)) * int64_t(x.size(3));
     const int64_t k_len = int64_t(x.size(1) / o->groups) * int64_t(w.size(2)) * int64_t(w.size(3));
@@ -1735,19 +1764,26 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
             const device::GraphConvShape shape{p.n,p.c,p.h,p.w,p.o,p.kh,p.kw,p.ho,p.wo,
                 p.sh,p.sw,p.ph,p.pw,p.dh,p.dwd,p.g};
             device::graph_conv(mbuf(x),mbuf(w),mbuf(*out[0]),shape,
-                               graphMode && std::strcmp(graphMode,"chain")==0);
-            return;   // MPSGraph: F32 档(默认路由)或显式实验开关
+                               graphMode && std::strcmp(graphMode,"chain")==0,
+                               bias?mbuf(*bias):device::MBuf{},act);
+            return true;   // 偏置+激活已入图; MPSGraph: F32 档或显式实验开关
         }
     }
     const ConvRoute route=conv_route(x,w,*out[0],*o);
-    if(route==ConvRoute::Simd || route==ConvRoute::SimdNarrow){simd_conv(in,out,*o,false,false,route==ConvRoute::SimdNarrow);return;}
+    // SIMD 核内直出偏置+silu(不支持 relu → relu 落到后续路由+包装层尾声)
+    if((route==ConvRoute::Simd || route==ConvRoute::SimdNarrow)
+       && o->activation != ConvActivation::Relu) {
+        simd_conv(in,out,*o,bias!=nullptr,o->activation==ConvActivation::Silu,
+                  route==ConvRoute::SimdNarrow);
+        return true;
+    }
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
         const int spatial=int(x.size(2)*x.size(3));
         gemm_run(w,x,*out[0],int(w.size(0)),spatial,int(x.size(1)),int(x.size(1)),spatial,0,
                  precision_code(ctx.precision));
-        return;
+        return false;   // gemm 无尾声: 包装层补(单核)
     }
     const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
     const bool mps_default = !mps && f32_only && dense_mps;
@@ -1775,11 +1811,16 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
             result.off+=(uint64_t(n)*w.size(0)*S+uint64_t(g)*og*S+start)*sizeof(float);
             device::MBuf tile_result{scratch.buf,uint64_t(K)*tile*sizeof(float)};
             device::mps_gemm(weights,scratch,tile_result,og,count,K,K,count,count,false);
-            const long long ss[2]={count,1},ds[2]={S,1},shape[2]={og,count};
-            strided_copy_raw_mt(tmp.p,tile_result.off,gpu_handle(*out[0]),result.off,
-                                2,ss,ds,shape,static_cast<long long>(og)*count);
+            // 散射回写 = 契约尾声核内兑现(原为 strided_copy + 独立 epilogue 两核)
+            static id<MTLComputePipelineState> scatter=nil;
+            if(!scatter)scatter=device::pipeline(kMslConv,"conv_scatter");
+            const int sp[6]={og*count,count,S,int(g*og),bias?1:0,act};
+            const device::MBuf sb[3]={device::MBuf{scratch.buf,tile_result.off},result,
+                                      bias?mbuf(*bias):result};
+            device::dispatch_bufs(scatter,sb,3,sp,sizeof(sp),
+                MTLSizeMake(rup(og*count,256),1,1),MTLSizeMake(256,1,1));
         }
-        return;
+        return true;
     }
     // Depthwise/small groups retain direct convolution: channel tiling wastes lanes there.
     if(w.size(0)/o->groups>=8 && !std::getenv("ZNN_METAL_DIRECT_CONV")) {
@@ -1787,19 +1828,19 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
         if(w.size(0)/o->groups==8 && !std::getenv("ZNN_METAL_NARROW_OFF")) {
             static id<MTLComputePipelineState> narrow=nil;
             if(!narrow)narrow=device::pipeline(kMslConv,"convtile_narrow");
-            ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec);
-            const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
+            ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec,bias?1:0,act);
+            const device::MBuf bufs[4]={mbuf(x),mbuf(w),bias?mbuf(*bias):mbuf(x),mbuf(*out[0])};
             device::dispatch_bufs(narrow,bufs,4,&pc,sizeof(pc),
                 MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,8),pc.n*pc.g),MTLSizeMake(16,8,1));
-            return;
+            return true;
         }
         static id<MTLComputePipelineState> tile=nil;
         if(!tile)tile=device::pipeline(kMslConv,"convtile");
-        ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec);
-        const device::MBuf bufs[4]={mbuf(x),mbuf(w),mbuf(x),mbuf(*out[0])};
+        ConvPcM pc=conv_pcm(x,w,*out[0],*o,prec,bias?1:0,act);
+        const device::MBuf bufs[4]={mbuf(x),mbuf(w),bias?mbuf(*bias):mbuf(x),mbuf(*out[0])};
         device::dispatch_bufs(tile,bufs,4,&pc,sizeof(pc),
             MTLSizeMake(rup(pc.ho*pc.wo,32)/2,rup(pc.o/pc.g,32)/2,pc.n*pc.g),MTLSizeMake(16,16,1));
-        return;
+        return true;
     }
     static id<MTLComputePipelineState> p = nil;
     if (!p) p = device::pipeline(kMslConv, "convfwd");
@@ -1809,24 +1850,20 @@ static void conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     device::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)out[0]->numel(), 256), 1, 1),
                           MTLSizeMake(256, 1, 1));
+    return false;   // 朴素核无尾声: 包装层补
+}
 }
 
 // conv2d 入口: 可选 bias(in[2], [O]) + 尾部激活(Conv2dOptions.activation)。
-// SIMD 路内核直出(现仅 silu); 其余路由先纯卷积再一遍偏置+激活尾声。
+// 各路由对契约的核内兑现: convtile/图/散射路径直出; SIMD 核直出(现仅 silu);
+// 1×1-gemm 与朴素核由包装层补一遍偏置+激活尾声(单核)。
 void conv2d_metal(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     const bool bias = in.size() > 2;
     const int act = int(o->activation);       // 0 none / 1 relu / 2 silu
     if (bias || act != 0) {
-        const ConvRoute route = conv_route(*in[0], *in[1], *out[0], *o);
-        if ((route == ConvRoute::Simd || route == ConvRoute::SimdNarrow)
-            && o->activation != ConvActivation::Relu) {
-            simd_conv(in, out, *o, bias, o->activation == ConvActivation::Silu,
-                      route == ConvRoute::SimdNarrow);
-            return;
-        }
-        conv2d_metal_plain(ctx, in, out, options);
+        if (conv2d_metal_plain(ctx, in, out, options)) return;
         if (!out[0]->numel()) return;
         static id<MTLComputePipelineState> epilogue = nil;
         if (!epilogue) epilogue = device::pipeline(R"MSL(

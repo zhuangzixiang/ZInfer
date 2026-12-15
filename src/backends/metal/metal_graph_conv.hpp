@@ -4,17 +4,20 @@ namespace {
 struct GraphJob {MBuf x,w,y;GraphConvShape s;};
 std::unique_ptr<GraphJob> graphPending;
 
-void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={},float eps=0,bool silu=false) {
+void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={},float eps=0,bool silu=false,
+                   MBuf bias={},int act=0) {
     @autoreleasepool {
     const auto& s=job.s;const bool norm=output.buf!=nil;
+    const bool ep=bias.buf!=nil;   // 卷积契约尾声: 偏置+激活入图
     // Offset slices are graph operations, never host copies or stale weight snapshots.
-    using Key=std::array<uint64_t,22>;
+    using Key=std::array<uint64_t,24>;
     uint32_t epsBits=0;std::memcpy(&epsBits,&eps,sizeof(eps));
     const Key key={uint64_t(s.n),uint64_t(s.c),uint64_t(s.h),uint64_t(s.w),uint64_t(s.o),
         uint64_t(s.kh),uint64_t(s.kw),uint64_t(s.ho),uint64_t(s.wo),uint64_t(s.sh),uint64_t(s.sw),
         uint64_t(s.ph),uint64_t(s.pw),uint64_t(s.dh),uint64_t(s.dw),uint64_t(s.g),
-        job.x.off,job.w.off,gamma.off,beta.off,uint64_t(norm)|(uint64_t(silu)<<1),epsBits};
-    struct Plan {Key key;MPSGraph* graph;MPSGraphTensor *x,*w,*raw,*gamma,*beta,*result;};
+        job.x.off,job.w.off,gamma.off,beta.off,uint64_t(norm)|(uint64_t(silu)<<1),epsBits,
+        bias.off,uint64_t(ep)|(uint64_t(act)<<1)};
+    struct Plan {Key key;MPSGraph* graph;MPSGraphTensor *x,*w,*raw,*gamma,*beta,*result,*bias;};
     static std::list<Plan> cache;
     auto it=std::find_if(cache.begin(),cache.end(),[&](const Plan& p){return p.key==key;});
     if(it!=cache.end())cache.splice(cache.begin(),cache,it);
@@ -37,6 +40,14 @@ void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={}
             paddingStyle:MPSGraphPaddingStyleExplicit dataLayout:MPSGraphTensorNamedDataLayoutNHWC
             weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
         auto conv=[p.graph convolution2DWithSourceTensor:x weightsTensor:w descriptor:d name:nil];
+        if(ep) {
+            auto bt=placeholder(@[@(s.o)],bias.off,p.bias);
+            auto b4=[p.graph reshapeTensor:bt withShape:@[@1,@1,@1,@(s.o)] name:nil];
+            conv=[p.graph additionWithPrimaryTensor:conv secondaryTensor:b4 name:nil];
+        }
+        if(act==1)conv=[p.graph reluWithTensor:conv name:nil];
+        else if(act==2)conv=[p.graph multiplicationWithPrimaryTensor:conv
+            secondaryTensor:[p.graph sigmoidWithTensor:conv name:nil] name:nil];
         p.raw=[p.graph transposeTensor:conv permutation:@[@0,@3,@1,@2] name:nil];
         if(norm) {
             auto g=placeholder(@[@1,@1,@1,@(s.o)],gamma.off,p.gamma);
@@ -61,6 +72,7 @@ void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={}
     auto feeds=[NSMutableDictionary dictionaryWithDictionary:@{p.x:bind(job.x,p.x),p.w:bind(job.w,p.w)}];
     // Preserve the observable convolution result even when the next operator is fused.
     auto results=[NSMutableDictionary dictionaryWithDictionary:@{p.raw:bind(job.y,p.raw)}];
+    if(ep)feeds[p.bias]=bind(bias,p.bias);
     if(norm){feeds[p.gamma]=bind(gamma,p.gamma);feeds[p.beta]=bind(beta,p.beta);results[p.result]=bind(output,p.result);}
     auto cb=begin_pending();if(profiling())cb.label=norm?@"mpsgraph_conv_norm":@"mpsgraph_conv";
     // Keep an evicted plan alive until its encoded commands complete.
@@ -75,12 +87,13 @@ void drain_graph_conv() {
     if(!graphPending)return;
     auto job=std::move(graphPending);execute_graph(*job);
 }
-void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& s,bool defer) {
+void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& s,bool defer,
+                MBuf bias={},int act=0) {
     // Reserve the current lifetime generation before allowing any buffer to be released.
     begin_pending();
     GraphJob job{x,w,y,s};
     if(defer)graphPending=std::make_unique<GraphJob>(job);
-    else execute_graph(job);
+    else execute_graph(job,{},{},{},0,false,bias,act);
 }
 bool graph_norm(MBuf x,MBuf gamma,MBuf beta,MBuf y,int n,int c,int h,int w,float eps,bool silu) {
     if(!graphPending || graphPending->y.buf!=x.buf || graphPending->y.off!=x.off)return false;

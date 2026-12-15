@@ -27,7 +27,8 @@ void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,boo
 
 // Graph plans contain only shapes. Tensor buffers are bound afresh each execution.
 struct GraphConvShape {int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g;};
-void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& shape,bool defer);
+void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& shape,bool defer,
+                MBuf bias = {},int act = 0);
 bool graph_norm(MBuf x,MBuf gamma,MBuf beta,MBuf y,int n,int c,int h,int w,float eps,bool silu);
 void drain_graph_conv();
 
