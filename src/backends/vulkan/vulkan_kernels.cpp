@@ -95,7 +95,7 @@ void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op) {
     Tensor& y = *out[0];
     BcMap pc{};
     pc.n = (int32_t)y.numel();
-    if (op <= 3) {                               // 二元: 广播步长图
+    if (op <= 3 || op >= 13) {                   // 二元: 广播步长图(13/14 = 加+激活)
         Tensor b = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
         if (!bcast_map(a, b, y.shape(), pc)) {
             throw std::runtime_error("znn: shapes not broadcastable");
@@ -806,6 +806,15 @@ ConvPc conv_pc(const Tensor& x, const Tensor& wt, const Tensor& y,
 void conv_gemm_epilogue(const Tensor* bias, const Conv2dOptions& o, Tensor& y) {
     if (!bias && o.activation == ConvActivation::None) return;
     Tensor yv = y;
+    if (bias && o.activation != ConvActivation::None) {
+        // 单派发: 广播加 + 激活(op 13/14)
+        Tensor b4 = bias->reshape(Shape{1, bias->numel(), 1, 1});
+        const Tensor* ins[2] = {&yv, &b4};
+        Tensor* outs[1] = {&y};
+        elementwise({ins, 2}, {outs, 1},
+                    o.activation == ConvActivation::Relu ? 13 : 14);
+        return;
+    }
     if (bias) {
         Tensor b4 = bias->reshape(Shape{1, bias->numel(), 1, 1});
         const Tensor* ins[2] = {&yv, &b4};

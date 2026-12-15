@@ -11,6 +11,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const int OP = 0;   // 0+ 1- 2* 3/ 4neg 5exp 6log
                                             // 7sqrt 8relu 9gelu 10sigmoid
                                             // 11tanh 12silu
+                                            // 13 add+relu 14 add+silu(卷积尾声)
 layout(binding = 0) buffer A  { float a[]; };
 layout(binding = 1) buffer Bb { float b[]; };
 layout(binding = 2) buffer Y  { float y[]; };
@@ -52,6 +53,9 @@ void main() {
         const float vb = b[ob];
         y[i] = (OP == 0) ? va + vb : (OP == 1) ? va - vb
              : (OP == 2) ? va * vb : va / vb;
+    } else if (OP >= 13) {   // 二元广播加 + 激活(卷积尾声单派发)
+        const float v = va + b[ob];
+        y[i] = (OP == 13) ? (v > 0.0 ? v : 0.0) : v / (1.0 + exp(-v));
     } else {
         y[i] = unary_op(va);   // 一元: B 占位
     }
