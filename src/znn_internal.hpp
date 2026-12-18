@@ -10,6 +10,9 @@
 #include "znn.hpp"
 #include <atomic>
 #include "backends/cuda/cuda_backend.hpp"
+#if defined(__APPLE__) && defined(ZNN_METAL)
+#include "backends/metal/metal_backend.hpp"
+#endif
 #include <stdexcept>
 #include <string>
 #include <memory>

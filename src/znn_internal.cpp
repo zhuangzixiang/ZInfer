@@ -515,6 +515,56 @@ Tensor Tensor::from_host(const void* data, Shape shape, DType dtype, Device devi
     return t;
 }
 
+Tensor Tensor::from_texture(const void* texture, TextureFormat format, Device device) {
+    require(texture != nullptr, "from_texture: null texture");
+    const int value = static_cast<int>(format);
+    require(value >= 0 && value <= 11, "from_texture: unsupported format");
+    const int order = value % 4;
+    const int component = value / 4;
+    const int channels = order >= 2 ? 4 : 3;
+    const DType dtype = component == 0 ? DType::U8
+                      : component == 1 ? DType::I32 : DType::F32;
+    int width = 0;
+    int height = 0;
+    if (device == Device::CUDA) {
+#if defined(_WIN32) && defined(ZNN_CUDA)
+        require(cuda_backend::d3d11_texture_size(texture, width, height),
+                "from_texture: invalid D3D11 texture");
+        Shape shape;
+        shape.rank = 4;
+        shape.dims[0] = 1;
+        shape.dims[1] = channels;
+        shape.dims[2] = height;
+        shape.dims[3] = width;
+        Tensor t = Tensor::empty(shape, dtype, device);
+        cuda_backend::from_d3d11_texture(texture, t.impl_->storage->data(),
+                                         width, height, value);
+        return t;
+#else
+        throw std::runtime_error("from_texture: CUDA backend unavailable");
+#endif
+    }
+    if (device == Device::Metal) {
+#if defined(__APPLE__) && defined(ZNN_METAL)
+        require(metal_backend::cvpixelbuffer_size(texture, width, height),
+                "from_texture: invalid CVPixelBuffer");
+        Shape shape;
+        shape.rank = 4;
+        shape.dims[0] = 1;
+        shape.dims[1] = channels;
+        shape.dims[2] = height;
+        shape.dims[3] = width;
+        Tensor t = Tensor::empty(shape, dtype, device);
+        metal_backend::from_cvpixelbuffer(texture, t.impl_->storage->data(),
+                                          width, height, value);
+        return t;
+#else
+        throw std::runtime_error("from_texture: Metal backend unavailable");
+#endif
+    }
+    throw std::runtime_error("from_texture: only CUDA/Metal devices are supported");
+}
+
 // ============================================================ 元信息
 
 const Shape& Tensor::shape() const {
@@ -814,9 +864,12 @@ Tensor Tensor::clone() const {
 template <class T>
 T* Tensor::data() const {
     if constexpr (std::is_same<T, float>::value || std::is_same<T, uint16_t>::value
-                  || std::is_same<T, int64_t>::value) {
+                  || std::is_same<T, int64_t>::value || std::is_same<T, uint8_t>::value
+                  || std::is_same<T, int32_t>::value) {
         const DType want = std::is_same<T, float>::value ? DType::F32
-            : std::is_same<T, uint16_t>::value ? DType::F16 : DType::I64;
+            : std::is_same<T, uint16_t>::value ? DType::F16
+            : std::is_same<T, uint8_t>::value ? DType::U8
+            : std::is_same<T, int32_t>::value ? DType::I32 : DType::I64;
         if (!impl_ || !impl_->storage || impl_->device != Device::CPU
             || (impl_->dtype != want && !(std::is_same<T, uint16_t>::value
                 && impl_->dtype == DType::BF16))) {
@@ -839,8 +892,8 @@ T* Tensor::data() const {
         return reinterpret_cast<T*>(impl_->storage->data());
     } else {
         static_assert(!sizeof(T),
-                      "data<T>: T must be float/uint16_t/int64_t/CudaDataPtr/"
-                      "MetalDataPtr/VulkanDataPtr");
+                      "data<T>: T must be float/uint16_t/int64_t/uint8_t/int32_t/"
+                      "CudaDataPtr/MetalDataPtr/VulkanDataPtr");
     }
 }
 
@@ -865,6 +918,8 @@ T Tensor::item() const {
 template ZNN_API float*                Tensor::data<float>() const;
 template ZNN_API int64_t*              Tensor::data<int64_t>() const;
 template ZNN_API uint16_t*             Tensor::data<uint16_t>() const;
+template ZNN_API uint8_t*              Tensor::data<uint8_t>() const;
+template ZNN_API int32_t*              Tensor::data<int32_t>() const;
 template ZNN_API Tensor::CudaDataPtr*  Tensor::data<Tensor::CudaDataPtr>() const;
 template ZNN_API Tensor::MetalDataPtr* Tensor::data<Tensor::MetalDataPtr>() const;
 template ZNN_API Tensor::VulkanDataPtr* Tensor::data<Tensor::VulkanDataPtr>() const;

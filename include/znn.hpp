@@ -84,16 +84,41 @@ public:
 
 struct TensorTape;   // 内部: 归属张量的计算记录(见 autograd.hpp)
 
+// 纹理像素格式: 同时描述目标张量的通道数/顺序、component type 与每通道位宽。
+// 枚举值可继续按 ZNN DType 扩展。
+enum class TextureFormat : std::uint8_t {
+    RGB_U_8 = 0,    // 3 通道 RGB；unsigned 8-bit/通道；目标 DType::U8
+    BGR_U_8 = 1,    // 3 通道 BGR；unsigned 8-bit/通道；目标 DType::U8
+    RGBA_U_8 = 2,   // 4 通道 RGBA；unsigned 8-bit/通道；目标 DType::U8
+    BGRA_U_8 = 3,   // 4 通道 BGRA；unsigned 8-bit/通道；目标 DType::U8
+    RGB_I_32 = 4,   // 3 通道 RGB；signed 32-bit/通道；目标 DType::I32
+    BGR_I_32 = 5,   // 3 通道 BGR；signed 32-bit/通道；目标 DType::I32
+    RGBA_I_32 = 6,  // 4 通道 RGBA；signed 32-bit/通道；目标 DType::I32
+    BGRA_I_32 = 7,  // 4 通道 BGRA；signed 32-bit/通道；目标 DType::I32
+    RGB_F_32 = 8,   // 3 通道 RGB；float32/通道；目标 DType::F32
+    BGR_F_32 = 9,   // 3 通道 BGR；float32/通道；目标 DType::F32
+    RGBA_F_32 = 10, // 4 通道 RGBA；float32/通道；目标 DType::F32
+    BGRA_F_32 = 11, // 4 通道 BGRA；float32/通道；目标 DType::F32
+};
+
 class ZNN_API Tensor {
 public:
+    // 拷贝 host 内存构造张量(拷贝完成即与源内存无关)
+    static Tensor from_host(const void* data, Shape shape, DType dt = DType::F32, Device dev = Device::CPU);
+
+    // 从平台 GPU 纹理构造张量(转换完成即与源纹理无关)。
+    // 输出张量固定为 NCHW 连续布局 [1, C, H, W]：C 由 format 决定，
+    // H/W 来自源纹理尺寸；不做缩放或 letterbox。
+    // format 同时决定目标通道数/顺序、component type 与每通道位宽，目标 dtype
+    // 为 U8/I32/F32。当前 dev 仅支持 CUDA(Windows D3D11 纹理)与
+    // Metal(macOS CVPixelBuffer)；其他设备/纹理类型或不支持的源格式抛异常。
+    static Tensor from_texture(const void* texture, TextureFormat format, Device dev);
+
     // ---- 创建(目标设备默认 CPU) ----
     static Tensor zeros(Shape shape, DType dt = DType::F32, Device dev = Device::CPU);
     static Tensor ones (Shape shape, DType dt = DType::F32, Device dev = Device::CPU);
     static Tensor empty(Shape shape, DType dt = DType::F32, Device dev = Device::CPU);
     static Tensor full (Shape shape, double value, DType dt = DType::F32, Device dev = Device::CPU);
-    // 拷贝 host 内存构造张量(拷贝完成即与源内存无关)
-    static Tensor from_host(const void* data, Shape shape,
-                            DType dt = DType::F32, Device dev = Device::CPU);
     static Tensor arange(int64_t n, DType dt = DType::F32, Device dev = Device::CPU);
     static Tensor randn(Shape shape, unsigned seed = 0, DType dt = DType::F32, Device dev = Device::CPU);
 

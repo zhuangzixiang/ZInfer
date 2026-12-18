@@ -443,11 +443,12 @@ void gemm_run(const Tensor& a, const Tensor& b, Tensor& y,
     if (!p) p = device::pipeline(kMslGemm, "gemm");
     // Output is a logical M x N matrix even when y is an NCHW tensor.
     // 128 线程/组(4 SIMD 组), 每组 32x32 输出块 —— 硬件 8x8 矩阵累加。
-    // dispatch_bufs 走 dispatchThreads: grid 按线程数计(x = 块数×128)。
+    // dispatch_bufs 走 dispatchThreads: grid 按线程数计(x = 块数×128,
+    // 块数 = ceil(N/32); rup 是"取整到 32 倍", 直接乘会 32× 过量派发)。
     const int pc[8] = {M, N, K, lda, ldb, N, tb, int(prec)};
     const device::MBuf bufs[3] = {mbuf(a), mbuf(b), mbuf(y)};
     device::dispatch_bufs(p, bufs, 3, pc, sizeof(pc),
-                          MTLSizeMake(rup((uint32_t)N, 32) * 128, rup((uint32_t)M, 32), 1),
+                          MTLSizeMake(rup((uint32_t)N, 32) / 32 * 128, rup((uint32_t)M, 32) / 32, 1),
                           MTLSizeMake(128, 1, 1));
 }
 } // namespace
@@ -1735,7 +1736,6 @@ void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,b
     const device::MBuf bufs[4]={mbuf(*in[0]),mbuf(*in[1]),mbuf(bias?*in[2]:*in[0]),mbuf(*out[0])};
     device::dispatch_bufs(pipeline,bufs,4,&pc,sizeof(pc),
         MTLSizeMake((pc.conv.ho*pc.conv.wo+31)/32*threads,(pc.conv.o/pc.conv.g+rows-1)/rows,pc.conv.n*pc.conv.g),MTLSizeMake(threads,1,1));
-}
 }
 
 // 纯卷积主体(2 入; 图模式/路由/回退), 供 conv2d_metal 尾声路径复用

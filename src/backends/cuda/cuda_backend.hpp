@@ -31,6 +31,10 @@ void   fill_f32(void* p, size_t count, float value);
 void   copy_host_to_device(void* dst, const void* src, size_t bytes);
 void   copy_device_to_host(void* dst, const void* src, size_t bytes);
 void   copy_device_to_device(void* dst, const void* src, size_t bytes);
+#if defined(_WIN32)
+bool   d3d11_texture_size(const void* texture, int& width, int& height);
+void   from_d3d11_texture(const void* texture, void* dst, int width, int height, int format);
+#endif
 
 // ---- 执行流 ----
 // stream(): 所有内核/分配/拷贝统一走此流, 同流保序

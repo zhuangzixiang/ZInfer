@@ -45,7 +45,7 @@ void execute_graph(const GraphJob& job,MBuf gamma={},MBuf beta={},MBuf output={}
             auto b4=[p.graph reshapeTensor:bt withShape:@[@1,@1,@1,@(s.o)] name:nil];
             conv=[p.graph additionWithPrimaryTensor:conv secondaryTensor:b4 name:nil];
         }
-        if(act==1)conv=[p.graph reluWithTensor:conv name:nil];
+        if(act==1)conv=[p.graph reLUWithTensor:conv name:nil];
         else if(act==2)conv=[p.graph multiplicationWithPrimaryTensor:conv
             secondaryTensor:[p.graph sigmoidWithTensor:conv name:nil] name:nil];
         p.raw=[p.graph transposeTensor:conv permutation:@[@0,@3,@1,@2] name:nil];
@@ -88,7 +88,7 @@ void drain_graph_conv() {
     auto job=std::move(graphPending);execute_graph(*job);
 }
 void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& s,bool defer,
-                MBuf bias={},int act=0) {
+                MBuf bias,int act) {
     // Reserve the current lifetime generation before allowing any buffer to be released.
     begin_pending();
     GraphJob job{x,w,y,s};

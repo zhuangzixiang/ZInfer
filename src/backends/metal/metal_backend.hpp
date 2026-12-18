@@ -29,6 +29,9 @@ void   copy_device_to_host(void* dst, const void* src, size_t bytes);
 void   copy_device_to_host_off(void* dst, const void* src, size_t soff,
                                size_t bytes);
 void   copy_device_to_device(void* dst, const void* src, size_t bytes);
+bool   cvpixelbuffer_size(const void* pixel_buffer, int& width, int& height);
+void   from_cvpixelbuffer(const void* pixel_buffer, void* dst,
+                          int width, int height, int format);
 
 void layer_norm_silu_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 

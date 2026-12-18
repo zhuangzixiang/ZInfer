@@ -12,6 +12,7 @@
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <CoreVideo/CoreVideo.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <array>
@@ -361,6 +362,181 @@ void dispatch_bufs_tg(id<MTLComputePipelineState> p, const MBuf* bufs,
 }
 
 } // namespace device
+
+bool cvpixelbuffer_size(const void* pixel_buffer, int& width, int& height) {
+    if (!pixel_buffer) return false;
+    auto pb = (CVPixelBufferRef)pixel_buffer;
+    const size_t w = CVPixelBufferGetWidth(pb);
+    const size_t h = CVPixelBufferGetHeight(pb);
+    if (w == 0 || h == 0) return false;
+    width = static_cast<int>(w);
+    height = static_cast<int>(h);
+    return true;
+}
+
+void from_cvpixelbuffer(const void* pixel_buffer, void* dst,
+                        int width, int height, int format) {
+    if (!pixel_buffer || !dst) {
+        throw std::runtime_error("znn metal: empty CVPixelBuffer");
+    }
+    if (!st()->ok) {
+        throw std::runtime_error("znn metal: device unavailable");
+    }
+    auto pb = (CVPixelBufferRef)pixel_buffer;
+    const int w = static_cast<int>(CVPixelBufferGetWidth(pb));
+    const int h = static_cast<int>(CVPixelBufferGetHeight(pb));
+    if (w != width || h != height) {
+        throw std::runtime_error("znn metal: CVPixelBuffer size mismatch");
+    }
+    MTLPixelFormat source_format = MTLPixelFormatBGRA8Unorm;
+    bool src_bgra = true;
+    bool src_float = false;
+    switch (CVPixelBufferGetPixelFormatType(pb)) {
+    case kCVPixelFormatType_32BGRA:
+        source_format = MTLPixelFormatBGRA8Unorm;
+        src_bgra = false;
+        break;
+    case kCVPixelFormatType_32RGBA:
+        source_format = MTLPixelFormatRGBA8Unorm;
+        src_bgra = false;
+        break;
+    case kCVPixelFormatType_64RGBAHalf:
+        source_format = MTLPixelFormatRGBA16Float;
+        src_bgra = false;
+        src_float = true;
+        break;
+    case kCVPixelFormatType_128RGBAFloat:
+        source_format = MTLPixelFormatRGBA32Float;
+        src_bgra = false;
+        src_float = true;
+        break;
+    default:
+        throw std::runtime_error("znn metal: unsupported CVPixelBuffer pixel format");
+    }
+    flush_pending();
+    CVMetalTextureCacheRef cache = nullptr;
+    CVMetalTextureRef cv_texture = nullptr;
+    auto release_refs = [&]() {
+        if (cv_texture) {
+            CFRelease(cv_texture);
+            cv_texture = nullptr;
+        }
+        if (cache) {
+            CFRelease(cache);
+            cache = nullptr;
+        }
+    };
+    try {
+        CVReturn status = CVMetalTextureCacheCreate(
+            kCFAllocatorDefault, nullptr, st()->device, nullptr, &cache);
+        if (status != kCVReturnSuccess || !cache) {
+            throw std::runtime_error("znn metal: create texture cache failed");
+        }
+        status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, pb, nullptr, source_format,
+            static_cast<size_t>(width), static_cast<size_t>(height), 0, &cv_texture);
+        if (status != kCVReturnSuccess || !cv_texture) {
+            throw std::runtime_error("znn metal: create texture from CVPixelBuffer failed");
+        }
+        id<MTLTexture> source_texture = CVMetalTextureGetTexture(cv_texture);
+        if (!source_texture) {
+            throw std::runtime_error("znn metal: CVPixelBuffer texture unavailable");
+        }
+        static const char* kMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void texture_to_tensor(texture2d<float, access::read> src [[texture(0)]],
+                              device uchar* dst8 [[buffer(0)]],
+                              device int* dst32 [[buffer(1)]],
+                              device float* dstf [[buffer(2)]],
+                              constant int* params [[buffer(3)]],
+                              uint2 thread_position_in_grid [[thread_position_in_grid]]) {
+    uint x = thread_position_in_grid.x;
+    uint y = thread_position_in_grid.y;
+    const int width = params[0];
+    const int height = params[1];
+    const int target = params[2];
+    const int src_bgra = params[3];
+    const int src_float = params[4];
+    if (x >= uint(width) || y >= uint(height)) return;
+    float4 q = src.read(uint2(x, y));
+    float c[4];
+    if (src_bgra) {
+        c[0] = q.z;
+        c[1] = q.y;
+        c[2] = q.x;
+        c[3] = q.w;
+    } else {
+        c[0] = q.x;
+        c[1] = q.y;
+        c[2] = q.z;
+        c[3] = q.w;
+    }
+    if (!src_float) {
+        for (int i = 0; i < 4; ++i) {
+            c[i] = round(c[i] * 255.0f);
+        }
+    }
+    const int order = target % 4;
+    const int component = target / 4;
+    const bool target_rgb = (order == 0 || order == 2);
+    const bool target_alpha = (order >= 2);
+    float o[4];
+    if (target_rgb) {
+        o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; o[3] = c[3];
+    } else {
+        o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3];
+    }
+    const int channels = target_alpha ? 4 : 3;
+    const uint plane = uint(width) * uint(height);
+    for (int ch = 0; ch < channels; ++ch) {
+        const uint index = uint(ch) * plane + y * uint(width) + x;
+        if (component == 0) {
+            const float v = clamp(o[ch], 0.0f, 255.0f);
+            dst8[index] = uchar(round(v));
+        } else if (component == 1) {
+            dst32[index] = int(round(o[ch]));
+        } else {
+            dstf[index] = o[ch];
+        }
+    }
+}
+)MSL";
+        id<MTLComputePipelineState> pipeline = device::pipeline(kMsl, "texture_to_tensor");
+        if (!pipeline) {
+            throw std::runtime_error("znn metal: texture conversion pipeline unavailable");
+        }
+        MtlBuf* dst_handle = static_cast<MtlBuf*>(dst);
+        if (!dst_handle || !dst_handle->buffer) {
+            throw std::runtime_error("znn metal: destination buffer unavailable");
+        }
+        int params[5] = {width, height, format, src_bgra ? 1 : 0, src_float ? 1 : 0};
+        id<MTLCommandBuffer> command_buffer = [st()->queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setTexture:source_texture atIndex:0];
+        [encoder setBuffer:dst_handle->buffer offset:0 atIndex:0];
+        [encoder setBuffer:dst_handle->buffer offset:0 atIndex:1];
+        [encoder setBuffer:dst_handle->buffer offset:0 atIndex:2];
+        [encoder setBytes:params length:sizeof(params) atIndex:3];
+        MTLSize grid = MTLSizeMake(static_cast<NSUInteger>(width),
+                                   static_cast<NSUInteger>(height), 1);
+        MTLSize threadgroup = MTLSizeMake(16, 16, 1);
+        [encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
+        [encoder endEncoding];
+        [command_buffer commit];
+        [command_buffer waitUntilCompleted];
+        release_refs();
+        if (command_buffer.status == MTLCommandBufferStatusError) {
+            throw std::runtime_error(std::string("znn metal: texture conversion failed: ")
+                                     + (command_buffer.error ? command_buffer.error.localizedDescription.UTF8String
+                                                             : "unknown error"));
+        }
+    } catch (...) {
+        release_refs();
+        throw;
+    }
+}
 
 } // namespace metal_backend
 } // namespace znn
