@@ -1183,3 +1183,43 @@ M2 发现的 graph↔非graph 交错 1.2ms/帧在两年排期里第一次被机�
 闭括号使该块的开括号一直靠后文悬空闭括号配平 —— 删块时把配对一起清掉。
 Mac ztestkit 1349 全绿, E2E 与 [B2] 持平(yolo 3.05-3.40/unet 5.47, 负载回落
 后同窗口复测)。评分 7/10: 无风险的减法, 扣分在悬括号考古花了一轮构建。
+
+## [40] 最小算子包 P0/P1-1 落地: leaky 全后端 + ZModelKit 图接线/转换映射 + x4v3 端到端
+
+12-19 定案"1 新内核(leaky ~110 行)+图接线+转换映射覆盖 P0/P1"的执行轮, 全部
+Tier-0/1, 库零膨胀:
+
+- **P0-1 leaky**(ZInfer 1d39ce2): CPU=oneDNN eltwise_relu alpha 复用零新核;
+  CUDA 专核/VK OP15(BcMap.alpha)/Metal pc[4] 位型; unary_bwd 通道扩
+  UnaryBwdPc{fn,slope}(fn 首字节向后兼容)。Win ztestkit 2029/Mac 1355 全绿。
+  两处暗礁: VK elementwise 二元守卫 `op>=13` 会把 OP15 吞进二元分支(宿主+着色器
+  双处修); unary_kernel_fast 函数指针吃不下捕获 slope 的 lambda(shared 落
+  leaky_kernel 帮手)。
+- **P0-2 图接线**(ZMK d2ac8a2): matmul/embedding/sum/leaky_relu 四节点进
+  GraphProvider。坑: verify-gpu Release 里部署的旧 znn.dll 缺导出 → runtime
+  契约测试 RC=127 静默死, 换新 DLL 即绿。教训: **znn.dll 换代后必须重拷消费方
+  部署目录**。
+- **P0-3a 转换映射**(ZMK 69002f1): LeakyRelu/MatMul/Gelu 直映 + Gather→embedding
+  (const I64)+DepthToSpace CRD→reshape/transpose×3/reshape 五节点链(需静态形状
+  表: torch 新版 legacy 导出**不产中间 value_info**, 自导模型须过
+  onnx.shape_inference)。torch 的 flatten→Shape/Slice/Concat/Reshape 动态链与
+  F.gelu→Erf 链刻意不进(基本算子已覆盖后者)。verify-converter 树链着 11-20 的
+  zmodelkit_sdk 老快照缺 7 个导出, 改链 build-dll; 转换目标因主 CMakeLists 的
+  $<LINK_ONLY:ZNN> 不传头路径须显式链 ZNN::ZNN。
+- **PRelu 降级**(ZMK c1f4707): x4v3 的激活是 PReLU 而非 LeakyReLU(33×64 通道,
+  斜率有负值)。标量→单 leaky 节点; 逐通道(torch 导出为 (C,1,1))→
+  reshape(1,C,1,1)+relu+sub+mul+add 广播链, 免新内核。
+- **Resize 整数倍降级**(ZMK c79c664): nearest=reshape+mul(ones) repeat 处处
+  精确; linear(half_pixel)=repeat+**6-D 域零填掩码**(摊平后 (f,f) 对 (Hf,Wf)
+  不可广播, 踩过)+depthwise conv(2f+3)² 抽头, K=2f+3/pad=f+1 数值推导+对拍
+  验证(内部 2.4e-7); 边缘 2px ring 因 conv 零填 vs torch 夹边 —— 精确化需
+  slice/pad 图算子, 报价在案未做。upsample2x 原生 2×nearest 路径条件守卫化,
+  匹配集零变化。
+- **x4v3 E2E**: realesr-general-x4v3(BSD-3, 4.9MB) torch 重建 SRVGGNetCompact
+  (checkpoint 布局=conv0,prelu1,...,conv66, 首 conv 后也带激活) 导出 opset17 →
+  转换 2.3MB(zstd+fp16) → CPU/CUDA/VK 三后端**内域 err=2.71e-3 逐位一致**
+  (fp16 权重 34 层链量级), 全局 0.482 集中于 2px 边框 ring。复现件在
+  ZModelKit/runs/x4v3/(导出脚本+参考)。
+
+评分 8/10: 计划内零超纲(全 Tier-0/1, ZMK 净 +300 行换来 P0+P1 模型面), 扣分在
+转换器消费链的陈旧部署(DLL/老快照/LINK_ONLY)三连坑各花一轮排查。
