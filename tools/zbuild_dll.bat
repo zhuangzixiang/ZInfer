@@ -20,7 +20,7 @@ rem DLL (seen 2026-12-12: Conv2dOptions grew 8 bytes, 58 of 71 objects stayed ol
 rem robocopy /L /XO lists headers newer than the last-build mirror; exit code
 rem bit 1 = there are some => clean first. The mirror is re-synced after the build.
 set HDRCLEAN=
-for %%D in (include src) do (
+for %%D in (include src build-dll\vkgen) do (
     robocopy "%%D" "build-dll\.hdrmirror\%%D" *.hpp *.h /s /L /XO /NFL /NDL /NJH /NJS /NC /NS /NP >nul 2>&1
     if errorlevel 8 (
         echo [zbuild_dll] header scan failed for %%D
@@ -37,7 +37,7 @@ if defined HDRCLEAN (
     cmake --build build-dll --target clean >nul 2>&1
 )
 cmake --build build-dll --target znn || exit /b 1
-for %%D in (include src) do (
+for %%D in (include src build-dll\vkgen) do (
     robocopy "%%D" "build-dll\.hdrmirror\%%D" *.hpp *.h /s /XO /NFL /NDL /NJH /NJS /NC /NS /NP >nul 2>&1
 )
 

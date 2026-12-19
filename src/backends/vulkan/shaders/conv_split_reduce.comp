@@ -1,0 +1,23 @@
+#version 450
+// conv_tile split-K 的段归约 + 偏置/激活尾声。
+// partial 布局 [段][batch·O·spatial](E = n·o·spatial); 归约定序固定
+// (段号升序), 数值确定可复现。段平面由 conv_tile 裸写(未加偏置/激活)。
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer P { float p[]; };    // [S][E] 段部分和
+layout(binding = 1) readonly buffer Bs { float bs[]; };  // 偏置 [O](has_bias=0 时不读)
+layout(binding = 2) buffer Y { float y[]; };             // NCHW 输出 [E]
+
+layout(push_constant) uniform Pc {
+    int e, s, o, spatial;  // E=元素总数, 段数, 输出通道总数, 每图像空间数
+    int act, has_bias;     // 与 conv_tile 尾声同一语义
+} pc;
+
+void main() {
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.e) return;
+    float v = 0.0;
+    for (int k = 0; k < pc.s; ++k) v += p[k * pc.e + i];
+    if (pc.has_bias != 0) v += bs[(i / pc.spatial) % pc.o];
+    y[i] = pc.act == 1 ? max(v, 0.0) : pc.act == 2 ? v / (1.0 + exp(-v)) : v;
+}

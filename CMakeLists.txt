@@ -209,21 +209,19 @@ if(ZNN_VULKAN)
         get_filename_component(n ${sh} NAME_WE)
         list(APPEND ZNN_VK_HEADERS ${ZNN_VKGEN}/backends/vulkan/gen/${n}.h)
     endforeach()
+    # 头作为 OUTPUT 并列入 znn 源: 生成头变化会触发 vulkan_kernels.cpp 重编
+    # (BYPRODUCTS 不建依赖边 —— 曾因此把旧 SPIR-V 链进 DLL, 排查一下午)
     add_custom_command(
-        OUTPUT ${ZNN_VKGEN}/stamp
+        OUTPUT ${ZNN_VK_HEADERS}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${ZNN_VKGEN}/tmp
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${ZNN_VKGEN}/backends/vulkan/gen
         COMMAND ${CMAKE_COMMAND} -E env
             TEMP=${ZNN_VKGEN}/tmp TMP=${ZNN_VKGEN}/tmp
             ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_spirv.py
             ${ZNN_VKGEN}/backends/vulkan/gen
-        COMMAND ${CMAKE_COMMAND} -E touch ${ZNN_VKGEN}/stamp
-        BYPRODUCTS ${ZNN_VK_HEADERS}
         DEPENDS ${ZNN_VK_SHADERS} ${CMAKE_SOURCE_DIR}/tools/gen_spirv.py
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         COMMENT "Generating Vulkan SPIR-V headers")
-    add_custom_target(vk_spirv DEPENDS ${ZNN_VKGEN}/stamp)
-    add_dependencies(znn vk_spirv)
+    target_sources(znn PRIVATE ${ZNN_VK_HEADERS})
     target_include_directories(znn PRIVATE ${ZNN_VKGEN})
 endif()
 if(ZNN_METAL)

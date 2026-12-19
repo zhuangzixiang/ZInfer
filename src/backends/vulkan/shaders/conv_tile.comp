@@ -36,6 +36,7 @@ layout(push_constant) uniform Pc {
     int n, c, h, w, o, kh, kw, ho, wo;
     int sh, sw, ph, pw, dh, dwd, g;
     int act, has_bias;
+    int ks, cs;    // split-K: K 段数(1=不分段, 旧路径)与每段输入通道数
 } pc;
 
 const int TM = TM_TAPS & 15;
@@ -89,15 +90,16 @@ float q_tf32(float v) {                             // 尾数 23→10 位, RN-ev
 
 // 把第 LI 步装进寄存器组 RL。权重按预算行偏移取; 输入单段核按预算像素偏移取
 // (无效槽读后置 0), 通用路径查共享抽头表取(越界补 0)。
+// 步号为绝对值; qLo/qHi 是本工作组的 K 段边界(split-K 时是全 K 的子区间)。
 #define ZNN_LOAD(LI, RL)                                                       \
     {                                                                          \
-        const int li = min(LI, steps - 1);    /* 越界步: 重读末步的输入 */     \
+        const int li = min(LI, qHi - 1);      /* 越界步: 重读末步的输入 */     \
         const int ch = li / perCh, t0 = (li - ch * perCh) * TBK;               \
         const int tc = min(TBK, taps - t0);          /* 本步的抽头数(末段可不足) */ \
         const int xb = plane + ch * pc.h * pc.w;                                \
         const int wb = wb0 + ch * taps + t0;                                   \
         for (int k = 0; k < NAS; ++k)                                          \
-            RL[k] = (LI) < steps ? ZNN_Q(wt[wb + arow[k]]) : 0.0;              \
+            RL[k] = (LI) < qHi ? ZNN_Q(wt[wb + arow[k]]) : 0.0;                \
         for (int k = 0; k < NSLOT; ++k) {                                      \
             const int e = tr + k * step;                                       \
             float v = 0.0;                                                     \
@@ -178,8 +180,11 @@ void main() {
     const int spatial = pc.ho * pc.wo;
     const int tid = int(gl_LocalInvocationIndex);
     const int lr = int(gl_LocalInvocationID.y), lc = int(gl_LocalInvocationID.x);
-    const int bn = int(gl_WorkGroupID.z) / pc.g;
-    const int grp = int(gl_WorkGroupID.z) % pc.g;
+    // split-K: z 维在尾部多乘了段数 —— 先剥段再拆 batch/组(ks=1 时与旧解码一致)
+    const int seg = pc.ks > 1 ? int(gl_WorkGroupID.z) % pc.ks : 0;
+    const int zg = int(gl_WorkGroupID.z) / (pc.ks > 1 ? pc.ks : 1);
+    const int bn = zg / pc.g;
+    const int grp = zg % pc.g;
     const int oc0 = int(gl_WorkGroupID.y) * BM, pos0 = int(gl_WorkGroupID.x) * BN;
     const int pj = tid % BN;                   // 本线程装载的块内位置
     const int tr = tid / BN, step = 256 / BN;  // → 轮转到的抽头槽位
@@ -196,7 +201,10 @@ void main() {
         base_col = wo * pc.sw - pc.pw;
     }
     const int perCh = TAPS_C > 0 ? 1 : (taps + 15) / 16;   // 每个输入通道的 K 步数
-    const int steps = cg * perCh;                          // K 步总数
+    // ks=1 时宿主不填 cs(=0) —— kHi 取 cg, 即不分段的旧全量区间
+    const int kLo = pc.ks > 1 ? min(seg * pc.cs, cg) : 0;
+    const int kHi = pc.ks > 1 ? min(kLo + pc.cs, cg) : cg;
+    const int qLo = kLo * perCh, qHi = kHi * perCh;        // 本段 K 步区间
     const int plane = (bn * pc.c + grp * cg) * pc.h * pc.w; // 输入: 本 batch 本组首通道
     const int wb0 = grp * og * (cg * taps);                // 权重: 本组首输出通道
     const int g4 = swz4(pj >> 2), g4c = pj & 3;            // 本线程位置的 16B 组/分量
@@ -225,24 +233,24 @@ void main() {
     for (int i = 0; i < TM; ++i)
         for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
 
-    // 序言: 前 DEPTH 步只装进各组寄存器, 第 0 步写入共享块 0
+    // 序言: 本段前 DEPTH 步只装进各组寄存器, 段内第 0 步写入共享块 0
     float r0[SLOTS], r1[SLOTS], r2[SLOTS], r3[SLOTS];
     float r4[SLOTS], r5[SLOTS], r6[SLOTS], r7[SLOTS];
-    if (DEPTH > 0) ZNN_LOAD(0, r0)
-    if (DEPTH > 1) ZNN_LOAD(1, r1)
-    if (DEPTH > 2) ZNN_LOAD(2, r2)
-    if (DEPTH > 3) ZNN_LOAD(3, r3)
-    if (DEPTH > 4) ZNN_LOAD(4, r4)
-    if (DEPTH > 5) ZNN_LOAD(5, r5)
-    if (DEPTH > 6) ZNN_LOAD(6, r6)
-    if (DEPTH > 7) ZNN_LOAD(7, r7)
+    if (DEPTH > 0) ZNN_LOAD(qLo + 0, r0)
+    if (DEPTH > 1) ZNN_LOAD(qLo + 1, r1)
+    if (DEPTH > 2) ZNN_LOAD(qLo + 2, r2)
+    if (DEPTH > 3) ZNN_LOAD(qLo + 3, r3)
+    if (DEPTH > 4) ZNN_LOAD(qLo + 4, r4)
+    if (DEPTH > 5) ZNN_LOAD(qLo + 5, r5)
+    if (DEPTH > 6) ZNN_LOAD(qLo + 6, r6)
+    if (DEPTH > 7) ZNN_LOAD(qLo + 7, r7)
     ZNN_STORE(r0, 0)
     barrier();
 
     // 主循环按 DEPTH 步手写展开。进第 s 步时: 共享块 s&1 放着第 s 步, 寄存器组
     // r[(s+1)%DEPTH] 放着第 s+1 步, r[s%DEPTH] 已空; 于是本步
     //   累加 s → 把 r[(s+1)%DEPTH] 写入另一块 → 把第 s+DEPTH 步装进 r[s%DEPTH]。
-    for (int q = 0; q < steps; q += DEPTH) {
+    for (int q = qLo; q < qHi; q += DEPTH) {
         ZNN_STEP(q, q & 1, r1, q + DEPTH, r0)
         if (DEPTH == 2) {
             ZNN_STEP(q + 1, (q + 1) & 1, r0, q + DEPTH + 1, r1)
@@ -268,6 +276,10 @@ void main() {
             const int p = pos0 + TN * lc + j;
             if (oc < (grp + 1) * og && p < spatial) {
                 float v = acc[i][j];
+                if (pc.ks > 1) {   // split-K: 裸段和写段平面 [段][batch][O][spatial]
+                    y[((seg * pc.n + bn) * pc.o + oc) * spatial + p] = v;
+                    continue;
+                }
                 if (pc.has_bias != 0) v += bs[oc];
                 y[(bn * pc.o + oc) * spatial + p] =
                     pc.act == 1 ? max(v, 0.0)

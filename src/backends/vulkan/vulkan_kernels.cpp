@@ -33,6 +33,7 @@
 #include "backends/vulkan/gen/loss.h"
 #include "backends/vulkan/gen/conv.h"
 #include "backends/vulkan/gen/conv_tile.h"
+#include "backends/vulkan/gen/conv_split_reduce.h"
 #include "backends/vulkan/gen/pool.h"
 #include "backends/vulkan/gen/attention.h"
 #include "operators/shared.hpp"
@@ -791,6 +792,7 @@ struct ConvPc {
     int32_t n, c, h, w, o, kh, kw, ho, wo;
     int32_t sh, sw, ph, pw, dh, dwd, g;
     int32_t act, has_bias;
+    int32_t ks, cs;   // split-K 段参数(仅 conv_tile 前向读; 朴素 conv 忽略尾部)
 };
 ConvPc conv_pc(const Tensor& x, const Tensor& wt, const Tensor& y,
                const Conv2dOptions& o) {
@@ -800,7 +802,7 @@ ConvPc conv_pc(const Tensor& x, const Tensor& wt, const Tensor& y,
                   (int32_t)o.stride[0], (int32_t)o.stride[1],
                   (int32_t)o.pad[0], (int32_t)o.pad[1],
                   (int32_t)o.dilation[0], (int32_t)o.dilation[1],
-                  (int32_t)o.groups, int32_t(o.activation), 0};
+                  (int32_t)o.groups, int32_t(o.activation), 0, 1, 0};
 }
 // 1×1 GEMM 路径的偏置+激活尾声(原地同缓冲; 复用逐元素管线, 免独立图节点)
 void conv_gemm_epilogue(const Tensor* bias, const Conv2dOptions& o, Tensor& y) {
@@ -908,12 +910,49 @@ void conv2d_vulkan(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out
         void* p = bridge::get_pipeline(spirv::conv_tile, spirv::conv_tile_bytes,
                                        spec, unsigned(tn), 4, precision_code(ctx.precision));
         require(p, "conv tile pipeline");
+        const unsigned gn = (unsigned)((y.size(2) * y.size(3) + 32 * tn - 1) / (32 * tn));
+        const unsigned gm = (unsigned)((w.size(0) / o->groups + 8 * tm - 1) / (8 * tm));
+        const unsigned gz = (unsigned)(o->groups * x.size(0));
+        // split-K: 深层小空间卷积块数远低于每波容量, K 串行循环独占耗时;
+        // 把每组输入通道拆成 ks 段并行累加到段平面, 归约核收尾(定序, 确定性)。
+        // 段数上限: 补满一波为止 / 每段 ≥32 通道 / 段和缓冲 ≤32MB。
+        // ZNN_VK_CONV_SPLIT: "0" 关闭(同二进制对照); "N"(2-9 单数字) 强制段数(调试)。
+        const int64_t cg = x.size(1) / o->groups;
+        int64_t cap = 1;
+        if (const char* se = std::getenv("ZNN_VK_CONV_SPLIT");
+            se && se[0] >= '2' && se[1] == 0)
+            cap = se[0] - '0';
+        else if (!se || std::strcmp(se, "0") != 0) {
+            const int64_t blocks = int64_t(gn) * gm * gz;
+            if (cg >= 64 && y.numel() > 0)
+                cap = std::min<int64_t>({kConvWave / std::max<int64_t>(blocks, 1),
+                                         cg / 32, (int64_t(32) << 20) / (y.numel() * 4)});
+        }
+        if (cap >= 2) {
+            pc.ks = int32_t(cap);
+            pc.cs = int32_t((cg + cap - 1) / cap);
+            Tensor part = Tensor::empty(Shape{cap, y.numel()}, DType::F32,
+                                        y.device());
+            const VBuf pbufs[4] = {vhandle(x), vhandle(w),
+                                   bias ? vhandle(*bias) : vhandle(x), vhandle(part)};
+            bridge::dispatch_bufs(p, pbufs, 4, &pc, sizeof(pc), gn, gm,
+                                  gz * pc.ks);
+            void* pr = bridge::get_pipeline(spirv::conv_split_reduce,
+                                            spirv::conv_split_reduce_bytes, 0, 0, 3);
+            require(pr, "conv split reduce pipeline");
+            int32_t rpc[6] = {int32_t(y.numel()), pc.ks,
+                              int32_t(w.size(0)),
+                              int32_t(y.size(2) * y.size(3)),
+                              int32_t(o->activation), pc.has_bias};
+            VBuf rbufs[3] = {vhandle(part),
+                             bias ? vhandle(*bias) : vhandle(part), vhandle(y)};
+            bridge::dispatch_bufs(pr, rbufs, 3, rpc, sizeof(rpc),
+                                  (unsigned)((y.numel() + 255) / 256), 1, 1);
+            return;
+        }
         const VBuf bufs[4] = {vhandle(x), vhandle(w),
                               bias ? vhandle(*bias) : vhandle(x), vhandle(y)};
-        bridge::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc),
-                              (unsigned)((y.size(2) * y.size(3) + 32 * tn - 1) / (32 * tn)),
-                              (unsigned)((w.size(0) / o->groups + 8 * tm - 1) / (8 * tm)),
-                              (unsigned)(o->groups * x.size(0)));
+        bridge::dispatch_bufs(p, bufs, 4, &pc, sizeof(pc), gn, gm, gz);
         return;
     }
     void* p = bridge::get_pipeline(spirv::conv, spirv::conv_bytes, 0, 0, 4);

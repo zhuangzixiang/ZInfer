@@ -1212,3 +1212,50 @@ E2E: yolo 2.77-3.69 / unet 7.05-7.28 / unifp 41.5-42.5 —— 与改前(2.90/7.0
 **总结论**: "减节点数"只在主机/提交受限的后端(VK)有实测收益; CUDA 被 GEMM 质量
 封死, Metal 被内核间低成本封死。yolo 级微卷积的下一刀只剩: VK 主机录制(描述符
 缓存)与 Metal 内核执行时间本身。三模型当日窗口漂移 ~8%, 判持平必须同窗口交错。
+
+## [fix] Metal gemm 派发 32× 过量 — 工程化改动验证中捕获(2026-12-18)
+
+**现象**: ZNN/ZModelKit 工程化改动(texture IO 层)同步 Mac 重建后, E2E 爆炸:
+yolo 46.2-46.6 / unifp 3259-3266(unet 持平 6.9-7.6)。逐层排除: ModelKit IO 层
+(纯 znn::Tensor::matmul 最小探针同样 5.4ms/call)→ 编译环境(当日重编译 mmbench
+仍 464-1290 GF/s)→ dispatch API(dispatchThreads vs dispatchThreadgroups 无差)
+→ 常量槽位(slot 3/8 无差)→ 队列深度(25-600 无悬崖, 只见稳态退化)。
+
+**根因(2d3397d 引入)**: `gemm_run` 派发线程数写成 `rup(N,32)*128`, 而
+`rup(n,a)=取整到 a 的倍数`(≠向上取整除)→ x 方向 threadgroup 数 = rup(N,32)
+= **32× 于 tile 数 ceil(N/32)**(y 方向同病)。越界组 col/row 全被边界 guard
+挡住、对全零数据走完整 K 循环 → **结果正确但 32× 冗余计算** —— ztestkit 全绿
+因此未捕获; mmbench 台架当时手写了正确的 tile grid, 从未复验 app 实际公式 → 假绿。
+12-15 的 [M3] E2E 未受影响系当时测量的构建未含该 grid 改动。
+
+**修复(1 行)**: `MTLSizeMake(rup(N,32)/32*128, rup(M,32)/32, 1)`。
+验证: 最小探针 64×1024×64 5396→**66µs**(81×); ztestkit ALL GREEN 1349;
+E2E 三轮中位: yolo 46.3→**2.90** / unet 7.0→**7.0** / unifp 3260→**40.8**(ms)
+—— 全部回到历史最优带。**工程化改动(texture IO 层)三模型零回归结论成立**。
+
+**教训(并入教训库)**: 性能台架必须逐字复用被测调用路径的 grid 计算公式,
+不能手写"语义等价"版本 —— 正确性全绿 + 台架快 ≠ app 路径快。
+
+## [B1] VK conv_tile split-K(2026-12-19) — 机制成, 前提半证伪: yolo +6% / unet +1.5% / unifp 持平
+
+**机制**(shaders/conv_tile.comp + conv_split_reduce.comp 新 + vulkan_kernels.cpp ~50 行):
+深层小空间卷积(块数 < 每波容量 64 且每组输入通道 ≥64)把 K 按通道拆 ks 段,
+各段并行累加到段平面 [ks][E], 归约核定序求和 + 偏置/激活收尾。段数上限
+min(补满一波, 每段 ≥32ch, 段和缓冲 ≤32MB); `ZNN_VK_CONV_SPLIT=0` 关 / `N`
+强制(调试)。正确性: 7 形状探针(含批/组/大核/奇空间/非整除段) split-vs-plain
+全部 ≤3.5e-4(FMA 重排噪声级), ztestkit 2020 ALL GREEN。
+
+**E2E 交错 A/B(同窗口)**: yolo@128 VK **1.26→1.19 (+6%)** / unet 1.60→1.58
+(+1.5%) / unifp@640 6.13-6.26→6.20-6.32(噪声带持平)。
+
+**教训(M2 归因的修正)**: "unet conv_tile 1.40ms 需 split-K" 的欠载前提对多数
+卷积不成立 —— 分块代价模型天然选 (1,1) 小块把块数推到 ≥64, 264 个卷积各自
+不欠载, 1.40ms 是算力本身; 真正欠载的是空间 ≤3² 的头部卷积(yolo 受益来源)。
+
+**过程教训(比结果更值钱)**: 排查中段症状完全不可复现、单发对多发不一致、
+标记值纹丝不动 —— 根因是 **A1 出库后旧 gen/ 头仍在磁盘上, include 顺序
+src 先于 vkgen, 全部构建都在编旧 SPIR-V**; 加上 BYPRODUCTS 不建依赖边 +
+本机 ninja 记不到 MSVC 头依赖, 三层叠加把"改了着色器"变成"什么都没改"。
+修复: 删除盘上 gen/、CMake 改 OUTPUT+target_sources、zbuild_dll.bat 镜像
+扫描纳入 build-dll\vkgen。**以后凡 VK 着色器改动, 先字节级验证 SPIR-V 进了
+DLL 再谈行为**(python 搜 vkgen 头字节模式)。
