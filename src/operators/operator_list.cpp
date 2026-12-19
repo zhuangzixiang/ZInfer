@@ -15,6 +15,7 @@ extern const Operator g_add_operator, g_sub_operator, g_mul_operator, g_div_oper
 extern const Operator g_neg_operator, g_exp_operator, g_log_operator, g_sqrt_operator;
 extern const Operator g_relu_operator, g_gelu_operator, g_sigmoid_operator, g_tanh_operator;
 extern const Operator g_silu_operator, g_softmax_operator;
+extern const Operator g_leaky_relu_operator;
 extern const Operator g_sum_operator, g_mean_operator;
 extern const Operator g_matmul_operator, g_linear_operator;
 extern const Operator g_cat_operator, g_stack_operator;
@@ -46,6 +47,7 @@ const Operator* g_operator_list[] = {
     &g_sigmoid_operator,
     &g_tanh_operator,
     &g_silu_operator,
+    &g_leaky_relu_operator,
     &g_softmax_operator,
     &g_sum_operator,
     &g_mean_operator,

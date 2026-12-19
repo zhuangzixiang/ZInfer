@@ -22,6 +22,7 @@ layout(push_constant) uniform Pc {
     int dims[8];
     int sa[8];
     int sb[8];
+    float alpha;   // OP 15(leaky) 的负斜率; 其余 OP 不读
 } pc;
 
 float unary_op(float v) {
@@ -35,6 +36,7 @@ float unary_op(float v) {
     if (OP == 10) return 1.0 / (1.0 + exp(-v));
     if (OP == 11) return tanh(v);
     if (OP == 12) return v / (1.0 + exp(-v));
+    if (OP == 15) return v > 0.0 ? v : pc.alpha * v;   // leaky
     return v;
 }
 
@@ -53,7 +55,7 @@ void main() {
         const float vb = b[ob];
         y[i] = (OP == 0) ? va + vb : (OP == 1) ? va - vb
              : (OP == 2) ? va * vb : va / vb;
-    } else if (OP >= 13) {   // 二元广播加 + 激活(卷积尾声单派发)
+    } else if (OP == 13 || OP == 14) {   // 二元广播加 + 激活(卷积尾声单派发)
         const float v = va + b[ob];
         y[i] = (OP == 13) ? (v > 0.0 ? v : 0.0) : v / (1.0 + exp(-v));
     } else {

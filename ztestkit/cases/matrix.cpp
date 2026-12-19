@@ -84,6 +84,14 @@ ZTK_CASE(activation_scalar_oracle, false) {
             names[op],x.data<float>()[wi],ref(x.data<float>()[wi]),y.data<float>()[wi],worst);
         check(ok,std::string(names[op])+" independent scalar reference");
     }
+    {   // leaky_relu 带斜率参, 独立标量 oracle(斜率取 ESRGAN 的 0.1)
+        auto y=back(Activator::leaky_relu(on(ztk_dev,x),0.1f));bool ok=true;
+        for(int i=0;i<91;++i) {
+            double v=x.data<float>()[i], expected=v>0?v:0.1*v, actual=y.data<float>()[i];
+            ok=ok && std::isfinite(actual) && std::abs(actual-expected)<=1e-6*(1.+std::abs(expected));
+        }
+        check(ok,"leaky_relu independent scalar reference");
+    }
     auto y=back(Activator::softmax(xd));double total=0;
     for(int i=0;i<91;++i)total+=std::exp(double(x.data<float>()[i])-4.5);
     bool ok=true;
@@ -927,6 +935,28 @@ ZTK_CASE(grad_elementwise, true) {
     Tensor gcpu = run(Device::CPU);
     Tensor gdev = run(ztk_dev);
     cmp("grad sigmoid+gelu+sum", gcpu, gdev, 1e-4f);
+}
+
+ZTK_CASE(grad_leaky, true) {
+    auto run = [](Device d) {
+        Tensor x = Tensor::randn({6, 9}, 77).to_device(d);
+        x.requires_grad(true);
+        Tensor s = Tensor::sum(Activator::leaky_relu(x, 0.1f), 0);
+        Tensor::sum(s, 0).backward();
+        return back(x.grad());
+    };
+    Tensor gcpu = run(Device::CPU);
+    Tensor gdev = run(ztk_dev);
+    cmp("grad leaky(0.1)", gcpu, gdev, 1e-5f);
+    Tensor x = Tensor::randn({6, 9}, 77);
+    x.requires_grad(true);
+    Tensor::sum(Tensor::sum(Activator::leaky_relu(x, 0.1f), 0), 0).backward();
+    bool ok = true;
+    for (int i = 0; i < 54; ++i) {
+        const double expected = x.data<float>()[i] > 0 ? 1.0 : 0.1;
+        ok = ok && std::abs(x.grad().data<float>()[i] - expected) < 1e-6;
+    }
+    check(ok, "grad leaky oracle");
 }
 
 // 二元+广播链: mul 广播反传(grad_bcast 路径)

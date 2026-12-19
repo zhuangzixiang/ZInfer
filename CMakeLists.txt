@@ -40,6 +40,7 @@ set(ZNN_OPERATORS
     src/operators/log.cpp
     src/operators/sqrt.cpp
     src/operators/relu.cpp
+    src/operators/leaky.cpp
     src/operators/gelu.cpp
     src/operators/sigmoid.cpp
     src/operators/tanh.cpp

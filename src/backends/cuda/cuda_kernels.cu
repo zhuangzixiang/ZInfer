@@ -213,6 +213,22 @@ ZNN_UNARY_HOST(sigmoid_cuda, sigmoid_k)
 ZNN_UNARY_HOST(tanh_cuda, tanh_k)
 ZNN_UNARY_HOST(silu_cuda, silu_k)
 
+// leaky_relu: 斜率是运行时标量, 走不了 UnaryBwd 无参宏 —— 专核
+__global__ void leaky_relu_k(const float* x, float* y, long long n, float slope) {
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = x[i] > 0.f ? x[i] : slope * x[i];
+}
+void leaky_relu_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                     const void* options) {
+    struct LO { float slope; };                 // operators/leaky.cpp 选项镜像
+    const float slope = static_cast<const LO*>(options)->slope;
+    Tensor a = in[0]->is_contiguous() ? *in[0] : in[0]->clone();
+    const long long n = out[0]->numel();
+    leaky_relu_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(
+        dptr(a), dptr(*out[0]), n, slope);
+}
+
 void matmul_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                  const void*) {
     // 非连续视图(如反向里的转置)先材料化(GPU 原生 d2d 拷贝;
@@ -257,7 +273,7 @@ void adam_step_cuda(float* p, const float* g, float* m, float* v, long long n,
 }
 
 // ---- unary 反向内部算子(9 算子导数表, 与 shared.cpp unary_deriv 同步) ----
-__device__ float unary_deriv_d(int fn, float x, float y) {
+__device__ float unary_deriv_d(int fn, float x, float y, float slope) {
     switch (fn) {
     case 0: return -1.f;                                  // Neg
     case 1: return y;                                     // Exp
@@ -272,27 +288,29 @@ __device__ float unary_deriv_d(int fn, float x, float y) {
     }
     case 6: return y * (1.f - y);                         // Sigmoid
     case 7: return 1.f - y * y;                           // Tanh
-    default: {                                            // Silu
+    case 8: {                                             // Silu
         const float sg = 1.f / (1.f + expf(-x));
         return sg + x * sg * (1.f - sg);
     }
+    default: return x > 0.f ? 1.f : slope;                // Leaky
     }
 }
 
 __global__ void unary_bwd_k(const float* g, const float* x, const float* y,
-                            float* gi, long long n, int fn) {
+                            float* gi, long long n, int fn, float slope) {
     const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= n) return;
-    gi[i] = g[i] * unary_deriv_d(fn, x[i], y[i]);
+    gi[i] = g[i] * unary_deriv_d(fn, x[i], y[i], slope);
 }
 
 void unary_bwd_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                     const void* options) {
-    const int fn = static_cast<int>(*static_cast<const unsigned char*>(options));
+    struct Pc { unsigned char fn; float slope; };   // shared.hpp UnaryBwdPc 布局镜像
+    const Pc pc = *static_cast<const Pc*>(options);
     const long long n = out[0]->numel();
     unary_bwd_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(dptr(*in[0]), dptr(*in[1]),
                                        dptr(*in[2]), dptr(*out[0]),
-                                       n, fn);
+                                       n, (int)pc.fn, pc.slope);
 }
 
 // ---- 通用梯度广播/置换拷贝(sum/mean/permute 反向共用) ----

@@ -81,6 +81,23 @@ void unary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float))
     }
 }
 
+// leaky_relu 的斜率是运行期值, 函数指针帮手装不下 —— 独立同构循环
+void leaky_kernel(Span<const Tensor*> in, Span<Tensor*> out, float slope) {
+    const Tensor& x = *in[0];
+    Tensor& y = *out[0];
+    const float* xp = x.data<float>();
+    float* yp = y.data<float>();
+    int64_t es[8];
+    effective_strides(x, y.shape(), es);
+    Walker w;
+    for (int64_t i = 0; i < y.numel(); ++i) {
+        int64_t off = 0;
+        for (int64_t d = 0; d < y.dim_count(); ++d) off += w.idx[d] * es[d];
+        yp[i] = xp[off] > 0.f ? xp[off] : slope * xp[off];
+        w.advance(y.shape());
+    }
+}
+
 void binary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float)) {
     const Tensor& a = *in[0];
     const Tensor& b = *in[1];
@@ -111,7 +128,7 @@ void add_grad(BackwardContext& context) {
 
 // 一元导数表 d(x, y)。CUDA 端(unary_bwd_k)有同表——设备代码无法引用
 // 宿主函数, 改动须两侧同步
-float unary_deriv(UnaryBwd fn, float x, float y) {
+float unary_deriv(UnaryBwd fn, float x, float y, float slope) {
     switch (fn) {
     case UnaryBwd::Neg:     return -1.f;
     case UnaryBwd::Exp:     return y;
@@ -130,6 +147,7 @@ float unary_deriv(UnaryBwd fn, float x, float y) {
         const float sg = 1.f / (1.f + std::exp(-x));
         return sg + x * sg * (1.f - sg);
     }
+    case UnaryBwd::Leaky: return x > 0.f ? 1.f : slope;
     }
     return 0.f;
 }
@@ -141,7 +159,7 @@ static void unary_bwd_infer(Span<const TensorMeta*> in, const void*,
 
 static void unary_bwd_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                           const void* options) {
-    const UnaryBwd fn = *static_cast<const UnaryBwd*>(options);
+    const UnaryBwdPc pc = *static_cast<const UnaryBwdPc*>(options);
     const Tensor& g = *in[0];
     const Tensor& x = *in[1];
     const Tensor& y = *in[2];
@@ -151,7 +169,7 @@ static void unary_bwd_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
     const float* yp = y.data<float>();
     float* ip = gi.data<float>();
     for (int64_t i = 0; i < gi.numel(); ++i) {
-        ip[i] = gp[i] * unary_deriv(fn, xp[i], yp[i]);
+        ip[i] = gp[i] * unary_deriv(pc.fn, xp[i], yp[i], pc.slope);
     }
 }
 
@@ -161,7 +179,7 @@ const Operator g_unary_bwd_operator = {
     nullptr,                                   // 内部算子, 无二次反向
     unary_bwd_ref,
     {nullptr, ZNN_CUDA_K(unary_bwd_cuda), ZNN_METAL_K(unary_bwd_metal), ZNN_VULKAN_K(unary_bwd_vulkan)},
-    sizeof(UnaryBwd),
+    sizeof(UnaryBwdPc),
 };
 
 // ---- 可微深拷贝(Tensor::clone 经派发器: 建图 + 全后端原生拷贝) ----
@@ -208,12 +226,13 @@ const Operator g_clone_operator = {
     0,
 };
 
-void unary_grad(BackwardContext& context, UnaryBwd fn) {
+void unary_grad(BackwardContext& context, UnaryBwd fn, float slope) {
     // 经派发器原生执行(任意后端); 反向期间建图已全局关闭
     const Tensor* ins[3] = {context.grad_outputs[0], context.saved_inputs[0],
                             context.saved_outputs[0]};
+    const UnaryBwdPc pc{fn, slope};
     *context.grad_inputs[0] = OpDispatcher::instance().run(
-        &g_unary_bwd_operator, Span<const Tensor*>(ins, 3), &fn);
+        &g_unary_bwd_operator, Span<const Tensor*>(ins, 3), &pc);
 }
 
 // ============================================================ Eigen 快速内核

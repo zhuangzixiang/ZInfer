@@ -69,6 +69,7 @@ void* vbase(const Tensor& t) {
 struct BcMap {
     int32_t n, rank;
     int32_t dims[8], sa[8], sb[8];
+    float alpha = 0.f;   // OP 15(leaky) 负斜率(与 common.comp Pc 尾部对齐)
 };
 bool bcast_map(const Tensor& a, const Tensor& b, const Shape& out, BcMap& m) {
     m.rank = (int32_t)out.rank;
@@ -91,12 +92,14 @@ bool bcast_map(const Tensor& a, const Tensor& b, const Shape& out, BcMap& m) {
 }
 
 // 通用逐元素 host 入口: op 编码见 common.comp; 二元全维广播
-void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op) {
+void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op,
+                  float alpha = 0.f) {
     Tensor a = in[0]->is_contiguous() ? *in[0] : in[0]->clone();   // 视图材料化
     Tensor& y = *out[0];
     BcMap pc{};
+    pc.alpha = alpha;
     pc.n = (int32_t)y.numel();
-    if (op <= 3 || op >= 13) {                   // 二元: 广播步长图(13/14 = 加+激活)
+    if (op <= 3 || op == 13 || op == 14) {       // 二元: 广播步长图(13/14 = 加+激活)
         Tensor b = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
         if (!bcast_map(a, b, y.shape(), pc)) {
             throw std::runtime_error("znn: shapes not broadcastable");
@@ -163,6 +166,12 @@ void tanh_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, cons
 }
 void silu_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void*) {
     elementwise(in, out, 12);
+}
+
+void leaky_relu_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                       const void* options) {
+    struct LO { float slope; };                 // operators/leaky.cpp 选项镜像
+    elementwise(in, out, 15, static_cast<const LO*>(options)->slope);
 }
 
 // ---- GEMM: C[M,N] = A × op(B)(TB=1 时 B 为 [N,K] 行主序) ----
@@ -409,14 +418,17 @@ void softmax_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
 // ---- 直连内核(unary_bwd 经注册表槽位; 其余经 backend_slots 宏直调) ----
 void unary_bwd_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                       const void* options) {
-    const int fn = (int)*static_cast<const unsigned char*>(options);
+    struct Pc { unsigned char fn; float slope; };  // shared.hpp UnaryBwdPc 镜像
+    const Pc pc = *static_cast<const Pc*>(options);
     void* p = bridge::get_pipeline(spirv::unarybwd, spirv::unarybwd_bytes,
-                                   (uint32_t)fn, 0, 4);
+                                   (uint32_t)pc.fn, 0, 4);
     require(p, "unarybwd pipeline");
-    const int32_t n = (int32_t)out[0]->numel();
+    int32_t push[2] = {(int32_t)out[0]->numel(), 0};
+    std::memcpy(&push[1], &pc.slope, sizeof(float));
+    const auto n = push[0];
     const VBuf bufs[4] = {vhandle(*in[0]), vhandle(*in[1]), vhandle(*in[2]),
                          vhandle(*out[0])};
-    bridge::dispatch_bufs(p, bufs, 4, &n, sizeof(n),
+    bridge::dispatch_bufs(p, bufs, 4, push, sizeof(push),
                           (unsigned)((n + 255) / 256), 1, 1);
 }
 

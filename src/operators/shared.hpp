@@ -20,6 +20,7 @@ void infer_same(Span<const TensorMeta*> inputs, const void*, ShapeList& outs);  
 
 // ---- CPU 参考内核帮手(输出连续; 输入可为广播/strided 视图) ----
 void unary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float));
+void leaky_kernel(Span<const Tensor*> in, Span<Tensor*> out, float slope);
 void binary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float));
 
 // ---- CPU 快速内核(kernels[CPU] 槽位用): 连续+无广播走 Eigen SIMD,
@@ -29,7 +30,10 @@ void binary_kernel_fast(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(f
 
 // 一元反向内部算子: gi = g × d(x, y)。d 按枚举查表,
 // 经派发器原生执行于任意后端(CPU 循环 / CUDA 内核), 无公共 API
-enum class UnaryBwd : uint8_t { Neg, Exp, Log, Sqrt, ReLU, GELU, Sigmoid, Tanh, Silu };
+enum class UnaryBwd : uint8_t { Neg, Exp, Log, Sqrt, ReLU, GELU, Sigmoid, Tanh, Silu,
+                               Leaky };
+// unary_bwd 通道的选项布局(fn 首字节, 旧裸枚举指针读取兼容; slope 仅 Leaky 用)
+struct UnaryBwdPc { UnaryBwd fn; float slope; };
 extern const Operator g_unary_bwd_operator;
 
 // 可微深拷贝算子(Tensor::clone 经派发器走此: 建图 + 全后端原生拷贝)
@@ -38,8 +42,8 @@ extern const Operator g_clone_operator;
 // ---- 梯度规则帮手(输入连续假设, MNIST 路径成立; 非连续留待 contiguous 处理) ----
 // 加法专用: 两输入梯度 = grad_out 规约回各自形状; 减法须对第二输入取负
 void add_grad(BackwardContext& context);
-// 一元逐元素: 梯度 = grad_out * d(前向输入 x, 前向输出 y)
-void unary_grad(BackwardContext& context, UnaryBwd fn);
+// 一元逐元素: 梯度 = grad_out * d(前向输入 x, 前向输出 y); slope 仅 Leaky 用
+void unary_grad(BackwardContext& context, UnaryBwd fn, float slope = 0.f);
 
 // ---- 规约共用(sum/mean/autograd 复用) ----
 struct ReduceAttrs {                 // sum/mean 的调用选项

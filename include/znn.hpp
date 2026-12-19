@@ -244,6 +244,8 @@ public:
     static Tensor sigmoid(const Tensor& x);
     static Tensor tanh   (const Tensor& x);
     static Tensor silu   (const Tensor& x);
+    // 泄漏整流: y = x>0 ? x : slope·x(Real-ESRGAN/DeblurGAN 系激活)
+    static Tensor leaky_relu(const Tensor& x, float slope = 0.01f);
     static Tensor softmax(const Tensor& x, int64_t dim = -1);
 };
 

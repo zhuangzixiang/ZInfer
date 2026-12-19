@@ -65,6 +65,7 @@ void gelu_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*
 void sigmoid_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void tanh_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void silu_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+void leaky_relu_vulkan(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 
 // ---- 计算桥(内核文件使用; 实现于 vulkan_device.cpp, 隐藏 Vk* 类型) ----
 // 获取/派发/缓冲句柄经不透明指针流转, 内核文件不感知 Vulkan 结构

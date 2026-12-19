@@ -72,7 +72,8 @@ kernel void elementwise(device const float* a [[buffer(0)]],
                         r = 0.5f * va * (1.0f + tanh(k)); }
     else if (op == 10) r = 1.0f / (1.0f + exp(-va));
     else if (op == 11) r = tanh(va);
-    else r = va / (1.0f + exp(-va));   // 12 silu
+    else if (op == 12) r = va / (1.0f + exp(-va));
+    else r = va > 0.0f ? va : as_type<float>(pc[4]) * va;   // 15 leaky(pc[4]=斜率位型)
     y[i] = r;
 }
 )MSL";
@@ -331,7 +332,8 @@ void require(bool ok, const char* what) {
 }
 
 // 通用逐元素 host 入口(op 编码与 CUDA/Vulkan 一致; 二元全维广播)
-void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op) {
+void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op,
+                  float alpha = 0.f) {
     Tensor a = in[0]->is_contiguous() ? *in[0] : in[0]->clone();   // 视图材料化
     Tensor& y = *out[0];
     static id<MTLComputePipelineState> p = nil;   // 管线复用(同源码)
@@ -339,6 +341,7 @@ void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op) {
     int pc[40] = {0};
     pc[0] = (int)y.numel();
     pc[1] = op;
+    std::memcpy(&pc[4], &alpha, sizeof(float));   // 15 leaky 的斜率位型
     if (op <= 3) {                                // 二元: 广播步长图
         Tensor b = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
         pc[2] = (int)y.dim_count();
@@ -413,6 +416,12 @@ void tanh_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const
 }
 void silu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void*) {
     elementwise(in, out, 12);
+}
+
+void leaky_relu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                      const void* options) {
+    struct LO { float slope; };                 // operators/leaky.cpp 选项镜像
+    elementwise(in, out, 15, static_cast<const LO*>(options)->slope);
 }
 
 // ---- GEMM / linear ----
@@ -598,7 +607,7 @@ const char* kMslUnaryBwd = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
-float deriv(int fn, float xv, float yv) {
+float deriv(int fn, float xv, float yv, float slope) {
     if (fn == 0) return -1.0f;
     if (fn == 1) return yv;
     if (fn == 2) return 1.0f / xv;
@@ -613,8 +622,11 @@ float deriv(int fn, float xv, float yv) {
     }
     if (fn == 6) return yv * (1.0f - yv);
     if (fn == 7) return 1.0f - yv * yv;
-    const float sg = 1.0f / (1.0f + exp(-xv));   // Silu
-    return sg + xv * sg * (1.0f - sg);
+    if (fn == 8) {                                // Silu
+        const float sg = 1.0f / (1.0f + exp(-xv));
+        return sg + xv * sg * (1.0f - sg);
+    }
+    return xv > 0.0f ? 1.0f : slope;             // 9 Leaky
 }
 
 kernel void unarybwd(device const float* g [[buffer(0)]],
@@ -624,7 +636,7 @@ kernel void unarybwd(device const float* g [[buffer(0)]],
                      constant const int* pc [[buffer(8)]], uint3 tpig [[thread_position_in_grid]]) {
     const int i = (int)(tpig.x);
     if (i >= pc[0]) return;
-    gi[i] = g[i] * deriv(pc[1], x[i], yo[i]);
+    gi[i] = g[i] * deriv(pc[1], x[i], yo[i], as_type<float>(pc[2]));
 }
 )MSL";
 
@@ -710,8 +722,10 @@ void unary_bwd_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                      const void* options) {
     static id<MTLComputePipelineState> p = nil;
     if (!p) p = device::pipeline(kMslUnaryBwd, "unarybwd");
-    const int fn = (int)*static_cast<const unsigned char*>(options);
-    const int pc[2] = {(int)out[0]->numel(), fn};
+    struct Pc { unsigned char fn; float slope; };  // shared.hpp UnaryBwdPc 镜像
+    const Pc op = *static_cast<const Pc*>(options);
+    int pc[3] = {(int)out[0]->numel(), (int)op.fn, 0};
+    std::memcpy(&pc[2], &op.slope, sizeof(float));
     const device::MBuf bufs[4] = {mbuf(*in[0]), mbuf(*in[1]), mbuf(*in[2]),
                                   mbuf(*out[0])};
     const uint32_t n = (uint32_t)pc[0];

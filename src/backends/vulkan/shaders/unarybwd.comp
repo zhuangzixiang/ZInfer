@@ -1,6 +1,6 @@
 #version 450
 // 一元反向内部算子: gi[i] = g[i] × f'(x[i], y[i])
-// FN 经特化常量注入(0Neg 1Exp 2Log 3Sqrt 4ReLU 5GELU 6Sigmoid 7Tanh 8Silu)
+// FN 经特化常量注入(0Neg 1Exp 2Log 3Sqrt 4ReLU 5GELU 6Sigmoid 7Tanh 8Silu 9Leaky)
 // 与 CUDA unary_deriv_d 表逐行对应
 layout(local_size_x = 256) in;
 
@@ -11,7 +11,7 @@ layout(binding = 1) buffer X  { float x[]; };
 layout(binding = 2) buffer Yo { float yo[]; };
 layout(binding = 3) buffer Gi { float gi[]; };
 
-layout(push_constant) uniform Pc { int n; } pc;
+layout(push_constant) uniform Pc { int n; float slope; } pc;   // slope 仅 FN 9 用
 
 float deriv(float xv, float yv) {
     if (FN == 0) return -1.0;
@@ -27,8 +27,11 @@ float deriv(float xv, float yv) {
     }
     if (FN == 6) return yv * (1.0 - yv);
     if (FN == 7) return 1.0 - yv * yv;
-    const float sg = 1.0 / (1.0 + exp(-xv));   // Silu
-    return sg + xv * sg * (1.0 - sg);
+    if (FN == 8) {                              // Silu
+        const float sg = 1.0 / (1.0 + exp(-xv));
+        return sg + xv * sg * (1.0 - sg);
+    }
+    return xv > 0.0 ? 1.0 : pc.slope;          // 9 Leaky
 }
 
 void main() {
