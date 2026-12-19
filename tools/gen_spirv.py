@@ -27,11 +27,13 @@ def emit(name, spv_path, out_dir):
 
 if __name__ == '__main__':
     out_dir = sys.argv[1] if len(sys.argv) > 1 else 'src/backends/vulkan/gen'
+    # glslang 优先取 GLSLANG 环境变量(非 Windows 构建机可指 SDK 内的 glslang)
+    glslang = os.environ.get('GLSLANG', 'third_party/glslang/bin/glslang.exe')
     import glob, tempfile, subprocess
     for comp in glob.glob('src/backends/vulkan/shaders/*.comp'):
         name = os.path.splitext(os.path.basename(comp))[0]
         spv = os.path.join(tempfile.gettempdir(), name + '.spv')
-        r = subprocess.run(['third_party/glslang/bin/glslang.exe', '-V',
+        r = subprocess.run([glslang, '-V',
                             '--target-env', 'vulkan1.1', comp, '-o', spv],
                            capture_output=True)
         if r.returncode != 0:

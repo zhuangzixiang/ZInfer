@@ -1132,3 +1132,22 @@ up2x(cat+reshape 组合, 单次 11.3ms 样例)与高位 LN(dim1)(3.9ms@S1 形状
 - 调试插曲: VK binding 编号(2 缓冲派发是 0/1 非 0/2)、CUDA 边界变量
   (total vs hw_in)、测试悬空指针 —— 均为 kit 用例逐项暴露后修正;
   ztestkit 339 ALL GREEN(两种放置均验)。
+
+## [36] 仓库减负 A1: Vulkan SPIR-V 头出库(构建期生成)
+
+gen/ 20 个头(46,770 行, 全库 72%)是 gen_spirv.py 的确定性产物却入了库 ——
+修改 shaders 后靠手工再生, 曾多次忘同步(CMakeLists 注释声称"构建期生成"
+但从未接线)。本轮:
+
+- CMake ZNN_VULKAN 块加 stamp 式 custom command: glslang 编 20 个
+  shaders/*.comp → python 生成到 `<build>/vkgen/backends/vulkan/gen/`
+  (保持前缀, 源码 include 路径零改动) + include 目录指向 vkgen
+- TEMP 重定向到构建目录(glslang 对 C: 系统临时目录 EACCES 的老坑进 CMake)
+- gen_spirv.py 增 GLSLANG 环境变量(默认 third_party 路径不变; Android
+  交叉机构建机可指 SDK 内对应平台 glslang)
+- `git rm --cached` 20 头 + .gitignore
+
+**验证**: 生成头与入库版逐词一致(仅行尾 autocrlf 差); 全量重建 +
+ztestkit 2020 ALL GREEN; stamp 增量二次构建 no work。评分: 自评 8/10 ——
+一步把"6.5 万行大库"的真实手写量暴露为 ~1.8 万; 扣 2 分: 非 Windows
+VK 构建机从此需要 glslang(靠 GLSLANG 变量缓解, 未实测)。

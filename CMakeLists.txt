@@ -194,6 +194,37 @@ if(ZNN_VULKAN)
     target_compile_definitions(znn PRIVATE ZNN_VULKAN)
     # 加载器全动态(vulkan_device.cpp 经 LoadLibrary/dlopen + GetProcAddress
     # 解析全部入口点, 与 dynlib 同哲学) —— 无链接期依赖, 驱动自带即用
+    # SPIR-V 头构建期生成(gen/ 不入库): 生成到 <build>/vkgen 下并保持
+    # backends/vulkan/gen/ 前缀, 源码 include 路径不变。
+    # 依赖宿主 Python + glslang(默认 third_party/glslang/bin/glslang.exe,
+    # 可用 GLSLANG 环境变量改指 SDK 内对应平台的 glslang —— Android 交叉
+    # 构建机注意); TEMP 重定向到构建目录(glslang 对 C: 系统临时目录 EACCES)。
+    if(NOT Python3_Interpreter_FOUND)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    endif()
+    file(GLOB ZNN_VK_SHADERS ${CMAKE_SOURCE_DIR}/src/backends/vulkan/shaders/*.comp)
+    set(ZNN_VKGEN ${CMAKE_CURRENT_BINARY_DIR}/vkgen)
+    set(ZNN_VK_HEADERS)
+    foreach(sh ${ZNN_VK_SHADERS})
+        get_filename_component(n ${sh} NAME_WE)
+        list(APPEND ZNN_VK_HEADERS ${ZNN_VKGEN}/backends/vulkan/gen/${n}.h)
+    endforeach()
+    add_custom_command(
+        OUTPUT ${ZNN_VKGEN}/stamp
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${ZNN_VKGEN}/tmp
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${ZNN_VKGEN}/backends/vulkan/gen
+        COMMAND ${CMAKE_COMMAND} -E env
+            TEMP=${ZNN_VKGEN}/tmp TMP=${ZNN_VKGEN}/tmp
+            ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_spirv.py
+            ${ZNN_VKGEN}/backends/vulkan/gen
+        COMMAND ${CMAKE_COMMAND} -E touch ${ZNN_VKGEN}/stamp
+        BYPRODUCTS ${ZNN_VK_HEADERS}
+        DEPENDS ${ZNN_VK_SHADERS} ${CMAKE_SOURCE_DIR}/tools/gen_spirv.py
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "Generating Vulkan SPIR-V headers")
+    add_custom_target(vk_spirv DEPENDS ${ZNN_VKGEN}/stamp)
+    add_dependencies(znn vk_spirv)
+    target_include_directories(znn PRIVATE ${ZNN_VKGEN})
 endif()
 if(ZNN_METAL)
     target_compile_definitions(znn PRIVATE ZNN_METAL)
