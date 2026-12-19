@@ -25,6 +25,12 @@ struct MBuf { id<MTLBuffer> buf; uint64_t off; };
 // MPS uses the same pending command buffer and buffer lifetime tracking.
 void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,bool transpose_b);
 
+// 同帧引擎黏性: 本 pending 命令缓冲内已执行过 MPSGraph 卷积则为真 ——
+// dense 路由据此改道 graph, 避免 graph↔非graph 交错([M2] 实测 ~1.2ms/帧)。
+// 每次排空(flush_pending)复位。
+void note_graph_engine();
+bool graph_engine_active();
+
 // Graph plans contain only shapes. Tensor buffers are bound afresh each execution.
 struct GraphConvShape {int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g;};
 void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& shape,bool defer,

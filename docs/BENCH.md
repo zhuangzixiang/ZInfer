@@ -1259,3 +1259,17 @@ src 先于 vkgen, 全部构建都在编旧 SPIR-V**; 加上 BYPRODUCTS 不建依
 修复: 删除盘上 gen/、CMake 改 OUTPUT+target_sources、zbuild_dll.bat 镜像
 扫描纳入 build-dll\vkgen。**以后凡 VK 着色器改动, 先字节级验证 SPIR-V 进了
 DLL 再谈行为**(python 搜 vkgen 头字节模式)。
+
+## [B2] Metal 同帧引擎黏性(2026-12-19) — unet 7.0→5.5 (−22%), M2 预测兑现
+
+**机制**(~25 行): MtlState 增 per-pending 的 graph_engine 标记 —— graph_conv()
+执行时置位, flush_pending 复位; conv 路由里 dense_mps 形状在标记已置位时改道
+MPSGraph(单向: dense→graph), 消除 [M2] 实测的 graph↔非graph 引擎交错 ~1.2ms/帧。
+`ZNN_METAL_STICKY=0` 退出(同二进制对照)。
+
+**E2E 交错 A/B(Mac M4, 3 轮)**: unet@128 **6.95-7.03 → 5.45-5.53**(−22%,
+正中 M2 的"纯 graph 5.49"预测); yolo 3.29-3.39 → 3.05-3.45(噪声带平);
+unifp@640 39.3-40.0 → 40.3-40.8(**+2%, 已知代价**: 其 80² dense 卷积
+im2col+MPSGEMM 本快于 graph)。试过 area≤4096 形状门: unet 收益缩到 −7%
+(decoder 128² 卷积是获益主力), 无单调形状门能兼得 —— 取大舍小。
+ztestkit 1349 ALL GREEN。

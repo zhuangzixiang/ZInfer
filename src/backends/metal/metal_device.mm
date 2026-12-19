@@ -44,6 +44,7 @@ struct MtlState {
     struct Cached { id<MTLBuffer> buffer; size_t bytes; uint64_t ready; };
     std::vector<Cached> pool;
     bool ok = false;
+    bool graph_engine = false;   // 同帧引擎黏性: 本 pending 内已跑过 MPSGraph
 };
 MtlState* st() {
     static MtlState s;
@@ -60,6 +61,7 @@ void flush_pending() {
     device::drain_graph_conv();
     @autoreleasepool {
     auto* v=st();
+    v->graph_engine = false;   // 同帧引擎黏性随排空复位
     if(!v->pending) return;
     auto cb=v->pending;
     v->pending=nil; v->encoded=0;
@@ -210,6 +212,9 @@ namespace device {
 
 // Cache only shape-specific kernels, never tensor buffers or mutable weights.
 // New matrices wrap existing buffers and offsets; no host copy or per-op wait.
+void note_graph_engine() { st()->graph_engine = true; }
+bool graph_engine_active() { return st()->graph_engine; }
+
 void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,bool transpose_b) {
     @autoreleasepool {
     if(m<=0 || n<=0 || k<=0)throw std::runtime_error("znn MPS GEMM: invalid dimensions");

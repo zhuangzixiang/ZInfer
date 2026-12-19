@@ -1757,7 +1757,14 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     const int64_t area = int64_t(x.size(2)) * int64_t(x.size(3));
     const int64_t k_len = int64_t(x.size(1) / o->groups) * int64_t(w.size(2)) * int64_t(w.size(3));
     const bool dense_mps = area <= 16384 && k_len < 1536;
-    const bool graph_default = !graphMode && f32_only && !dense_mps;
+    // 同帧引擎黏性([M2]: graph↔非graph 交错 ~1.2ms/帧, unet 纯 graph 5.49 vs
+    // 混合 7.04): 本 pending 内已跑过 graph 后, dense 卷积改道 graph。
+    // 实测 unet −22%(含 128² decoder 卷积), unifp +2.5%(80² dense 本就快于
+    // graph, 无单调形状门能兼得) —— 取大舍小, ZNN_METAL_STICKY=0 退出。
+    const char* sticky_env = std::getenv("ZNN_METAL_STICKY");
+    const bool sticky = !sticky_env || std::strcmp(sticky_env, "0") != 0;
+    const bool graph_default =
+        !graphMode && f32_only && (!dense_mps || (sticky && device::graph_engine_active()));
     if((graphMode && std::strcmp(graphMode,"0")!=0) || graph_default) {
         if(!Runtime::grad_enabled() && x.is_contiguous() && w.is_contiguous()) {
             const auto p=conv_pcm(x,w,*out[0],*o);

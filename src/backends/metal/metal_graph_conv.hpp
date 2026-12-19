@@ -91,6 +91,7 @@ void graph_conv(MBuf x,MBuf w,MBuf y,const GraphConvShape& s,bool defer,
                 MBuf bias,int act) {
     // Reserve the current lifetime generation before allowing any buffer to be released.
     begin_pending();
+    note_graph_engine();   // 同帧黏性: 后续 dense 卷积改道 graph, 免引擎交错
     GraphJob job{x,w,y,s};
     if(defer)graphPending=std::make_unique<GraphJob>(job);
     else execute_graph(job,{},{},{},0,false,bias,act);
