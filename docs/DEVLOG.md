@@ -1151,3 +1151,18 @@ gen/ 20 个头(46,770 行, 全库 72%)是 gen_spirv.py 的确定性产物却入�
 ztestkit 2020 ALL GREEN; stamp 增量二次构建 no work。评分: 自评 8/10 ——
 一步把"6.5 万行大库"的真实手写量暴露为 ~1.8 万; 扣 2 分: 非 Windows
 VK 构建机从此需要 glslang(靠 GLSLANG 变量缓解, 未实测)。
+
+## [37] VK conv_tile split-K + SPIR-V 陈旧链三层修复
+
+M2 归因说 unet conv_tile 1.40ms"欠载需 split-K" —— 机制做出来并对拍全绿后,
+E2E 只 +1.5%: 代价模型天然选 (1,1) 小块, 块数本就 ≥64, 欠载前提对多数卷积
+不成立; 真受益的是 yolo 头部空间 ≤3² 卷积(+6%)。**先做端到端 A/B 再微观
+调优的老规矩又一次救了方向判断**。
+
+排查过程的教训值半天的钱: 症状随前置操作漂移、标记值纹丝不动、单发对多发
+不一致 —— 三层叠加的 SPIR-V 陈旧链: (1) A1 出库只 git rm --cached, 旧 gen/
+头还在盘上且 include 顺序 src 先于 vkgen; (2) custom command BYPRODUCTS 不建
+依赖边; (3) 本机 ninja 记不到 MSVC 头依赖(zbuild 镜像护栏只扫 include/src,
+漏了 vkgen)。修复: 删盘上 gen/ + CMake OUTPUT/target_sources + 镜像扫 vkgen;
+以后 VK 着色器改动先字节级验证 SPIR-V 进 DLL。评分 6/10: 结果小胜, 但把
+A1 的隐患链全部引爆并修净, 且 "M2 欠载归因" 得到修正。
