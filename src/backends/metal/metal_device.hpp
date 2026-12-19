@@ -14,7 +14,6 @@ namespace znn {
 namespace metal_backend {
 namespace device {
 
-bool supports_simd_matrix();
 id<MTLBuffer> buf_of(void* p);                        // Storage 句柄 → MTLBuffer
 void* mapped_of(void* p);                            // 句柄 → 共享内存映射指针
 id<MTLComputePipelineState> pipeline(const char* msl, // MSL 源码运行时编译

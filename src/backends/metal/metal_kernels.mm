@@ -18,7 +18,6 @@
 #include <string>
 #include "operators/shared.hpp"
 #include "operators/batch_norm_options.hpp"
-#include "backends/metal/metal_conv_simd.hpp"
 #include <array>
 #include <list>
 #include <cmath>
@@ -1690,53 +1689,6 @@ ConvPcM conv_pcm(const Tensor& x, const Tensor& wt, const Tensor& y,
 }
 } // namespace
 
-namespace {
-enum class ConvRoute {Tiled,Mps,Simd,SimdNarrow};
-// Metadata-only plans; no weight identity assumptions or persistent activations.
-ConvRoute conv_route(const Tensor& x,const Tensor& w,const Tensor& y,const Conv2dOptions& o) {
-    const char* mode=std::getenv("ZNN_METAL_CONV");
-    int policy=!mode?0:std::strcmp(mode,"auto")==0?1:std::strcmp(mode,"simd")==0?2:
-        std::strcmp(mode,"simd_auto")==0?3:std::strcmp(mode,"hybrid")==0?4:
-        std::strcmp(mode,"hybrid_narrow")==0?5:0;
-    if(!policy)return ConvRoute::Tiled;
-    using Key=std::array<int64_t,20>;
-    Key key{};for(int i=0;i<4;++i){key[i]=x.size(i);key[4+i]=w.size(i);}
-    key[8]=y.size(2);key[9]=y.size(3);
-    for(int i=0;i<2;++i){key[10+i]=o.stride[i];key[12+i]=o.pad[i];key[14+i]=o.dilation[i];}
-    key[16]=o.groups;key[17]=policy;key[18]=x.is_contiguous();key[19]=w.is_contiguous();
-    struct Plan {Key key;ConvRoute route;};static std::list<Plan> cache;
-    for(auto i=cache.begin();i!=cache.end();++i)if(i->key==key){cache.splice(cache.begin(),cache,i);return cache.front().route;}
-    const int64_t cg=x.size(1)/o.groups,og=w.size(0)/o.groups,K=cg*w.size(2)*w.size(3),S=y.size(2)*y.size(3);
-    ConvRoute route=ConvRoute::Tiled;
-    if(key[18]&&key[19]&&cg>1&&og>=8&&S>0) {
-        const bool dense=og>=64&&K>=128&&S>=256;
-        if(policy==2 || (policy==3&&dense)) {
-            if(!device::supports_simd_matrix())throw std::runtime_error("znn: SIMD matrix mode requires Apple GPU family 7+");
-            route=ConvRoute::Simd;
-        } else if(policy>=4) {
-            // Keep pointwise GEMM and dense spatial MPS; SIMD is a spatial candidate only.
-            const bool spatial=w.size(2)>1 || w.size(3)>1;
-            if(dense)route=ConvRoute::Mps;
-            if(spatial && S>=256 && K>=16 && device::supports_simd_matrix()) {
-                if(og==16 || og==32)route=ConvRoute::Simd;
-                else if(policy==5 && og==8)route=ConvRoute::SimdNarrow;
-            }
-        } else if(policy==1&&dense)route=ConvRoute::Mps;
-    }
-    cache.push_front({key,route});if(cache.size()>256)cache.pop_back();return route;
-}
-void simd_conv(Span<const Tensor*> in,Span<Tensor*> out,const Conv2dOptions& o,bool bias,bool silu,bool narrow) {
-    static id<MTLComputePipelineState> widePipeline=nil,narrowPipeline=nil;
-    auto& pipeline=narrow?narrowPipeline:widePipeline;
-    if(!pipeline)pipeline=device::pipeline(kMslConvSimd,narrow?"conv_simd_narrow":"conv_simd");
-    const int threads=narrow?32:128,rows=narrow?8:32;
-    if(pipeline.threadExecutionWidth!=32 || pipeline.maxTotalThreadsPerThreadgroup<threads)
-        throw std::runtime_error("znn: unsupported SIMD matrix execution width");
-    struct {ConvPcM conv;int32_t bias,act;} pc{conv_pcm(*in[0],*in[1],*out[0],o),bias?1:0,silu?1:0};
-    const device::MBuf bufs[4]={mbuf(*in[0]),mbuf(*in[1]),mbuf(bias?*in[2]:*in[0]),mbuf(*out[0])};
-    device::dispatch_bufs(pipeline,bufs,4,&pc,sizeof(pc),
-        MTLSizeMake((pc.conv.ho*pc.conv.wo+31)/32*threads,(pc.conv.o/pc.conv.g+rows-1)/rows,pc.conv.n*pc.conv.g),MTLSizeMake(threads,1,1));
-}
 
 // 纯卷积主体(2 入; 图模式/路由/回退), 供 conv2d_metal 尾声路径复用
 // 返回 true = 偏置/激活已核内处理(convtile/图/散射路径), 包装层免尾声。
@@ -1776,14 +1728,6 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
             return true;   // 偏置+激活已入图; MPSGraph: F32 档或显式实验开关
         }
     }
-    const ConvRoute route=conv_route(x,w,*out[0],*o);
-    // SIMD 核内直出偏置+silu(不支持 relu → relu 落到后续路由+包装层尾声)
-    if((route==ConvRoute::Simd || route==ConvRoute::SimdNarrow)
-       && o->activation != ConvActivation::Relu) {
-        simd_conv(in,out,*o,bias!=nullptr,o->activation==ConvActivation::Silu,
-                  route==ConvRoute::SimdNarrow);
-        return true;
-    }
     if(x.is_contiguous() && w.is_contiguous() && x.size(0)==1 && o->groups==1
        && w.size(2)==1 && w.size(3)==1 && o->stride[0]==1 && o->stride[1]==1
        && o->pad[0]==0 && o->pad[1]==0) {
@@ -1794,7 +1738,7 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     }
     const char* mps=std::getenv("ZNN_METAL_MPS_CONV");
     const bool mps_default = !mps && f32_only && dense_mps;
-    if((route==ConvRoute::Mps || (mps && std::strcmp(mps,"0")!=0) || mps_default)
+    if(((mps && std::strcmp(mps,"0")!=0) || mps_default)
        && x.is_contiguous() && w.is_contiguous()
        && x.size(1)/o->groups>1) {
         const int cg=int(x.size(1)/o->groups),og=int(w.size(0)/o->groups);
@@ -1859,10 +1803,9 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
                           MTLSizeMake(256, 1, 1));
     return false;   // 朴素核无尾声: 包装层补
 }
-}
 
 // conv2d 入口: 可选 bias(in[2], [O]) + 尾部激活(Conv2dOptions.activation)。
-// 各路由对契约的核内兑现: convtile/图/散射路径直出; SIMD 核直出(现仅 silu);
+// 各路由对契约的核内兑现: convtile/图/散射路径直出;
 // 1×1-gemm 与朴素核由包装层补一遍偏置+激活尾声(单核)。
 void conv2d_metal(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {

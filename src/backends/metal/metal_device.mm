@@ -254,10 +254,6 @@ void mps_gemm(MBuf a,MBuf b,MBuf y,int m,int n,int k,int lda,int ldb,int ldc,boo
     }
 }
 
-bool supports_simd_matrix() {
-    if(@available(macOS 11.0,iOS 14.0,*))return [st()->device supportsFamily:MTLGPUFamilyApple7];
-    return false;
-}
 id<MTLBuffer> buf_of(void* p) { return static_cast<MtlBuf*>(p)->buffer; }
 void* mapped_of(void* p) { flush_pending(); return static_cast<MtlBuf*>(p)->mapped; }
 
