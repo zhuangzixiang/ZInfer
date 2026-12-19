@@ -1218,8 +1218,9 @@ Tier-0/1, 库零膨胀:
 - **x4v3 E2E**: realesr-general-x4v3(BSD-3, 4.9MB) torch 重建 SRVGGNetCompact
   (checkpoint 布局=conv0,prelu1,...,conv66, 首 conv 后也带激活) 导出 opset17 →
   转换 2.3MB(zstd+fp16) → CPU/CUDA/VK 三后端**内域 err=2.71e-3 逐位一致**
-  (fp16 权重 34 层链量级), 全局 0.482 集中于 2px 边框 ring。复现件在
-  ZModelKit/runs/x4v3/(导出脚本+参考)。
+  (fp16 权重 34 层链量级), 全局 0.482 集中于 2px 边框 ring; Mac 同步后
+  **Metal 内域同 2.71e-3**(对 CUDA 输出差 2.35e-6, FP32 舍入级) —— 四后端
+  收口。复现件在 ZModelKit/runs/x4v3/(导出脚本+参考)。
 
 评分 8/10: 计划内零超纲(全 Tier-0/1, ZMK 净 +300 行换来 P0+P1 模型面), 扣分在
 转换器消费链的陈旧部署(DLL/老快照/LINK_ONLY)三连坑各花一轮排查。
