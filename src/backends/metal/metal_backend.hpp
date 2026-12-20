@@ -50,6 +50,7 @@ void sigmoid_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const voi
 void tanh_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void silu_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void leaky_relu_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+void prelu_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void matmul_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void linear_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void softmax_metal(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);

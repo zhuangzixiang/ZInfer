@@ -10,8 +10,10 @@ layout(binding = 0) buffer G  { float g[]; };
 layout(binding = 1) buffer X  { float x[]; };
 layout(binding = 2) buffer Yo { float yo[]; };
 layout(binding = 3) buffer Gi { float gi[]; };
+layout(binding = 4) buffer Sl { float sl[]; };   // FN 10(Prelu) 逐通道斜率
 
-layout(push_constant) uniform Pc { int n; float slope; } pc;   // slope 仅 FN 9 用
+// slope 仅 FN 9 用; c/inner 仅 FN 10 用(通道 = i/inner % c)
+layout(push_constant) uniform Pc { int n; float slope; int c; int inner; } pc;
 
 float deriv(float xv, float yv) {
     if (FN == 0) return -1.0;
@@ -37,5 +39,10 @@ float deriv(float xv, float yv) {
 void main() {
     const uint i = gl_GlobalInvocationID.x;
     if (i >= uint(pc.n)) return;
+    if (FN == 10) {                     // Prelu: gi = g·(x>0 ? 1 : s_c)
+        const int ch = int(i) / pc.inner % pc.c;
+        gi[i] = g[i] * (x[i] > 0.0 ? 1.0 : sl[ch]);
+        return;
+    }
     gi[i] = g[i] * deriv(x[i], yo[i]);
 }

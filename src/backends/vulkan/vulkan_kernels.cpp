@@ -99,7 +99,7 @@ void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op,
     BcMap pc{};
     pc.alpha = alpha;
     pc.n = (int32_t)y.numel();
-    if (op <= 3 || op == 13 || op == 14) {       // 二元: 广播步长图(13/14 = 加+激活)
+    if (op <= 3 || op == 13 || op == 14 || op == 16) {  // 二元: 广播步长图(13/14 加+激活, 16 prelu)
         Tensor b = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
         if (!bcast_map(a, b, y.shape(), pc)) {
             throw std::runtime_error("znn: shapes not broadcastable");
@@ -172,6 +172,19 @@ void leaky_relu_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out
                        const void* options) {
     struct LO { float slope; };                 // operators/leaky.cpp 选项镜像
     elementwise(in, out, 15, static_cast<const LO*>(options)->slope);
+}
+
+// prelu: slope 经广播图作 B 缓冲(重排为 x 秩的 (1,..,C,..,1) 视图)
+void prelu_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                  const void*) {
+    const Tensor& x = *in[0];
+    znn::Shape sh;                              // (1, C, 1, ..) 与 x 同秩
+    sh.rank = x.dim_count();
+    for (int64_t d = 0; d < sh.rank; ++d) sh.dims[d] = 1;
+    sh.dims[1] = x.size(1);
+    Tensor s4 = in[1]->reshape(sh);
+    const Tensor* ins[2] = {&x, &s4};
+    elementwise(Span<const Tensor*>(ins, 2), out, 16);
 }
 
 // ---- GEMM: C[M,N] = A × op(B)(TB=1 时 B 为 [N,K] 行主序) ----
@@ -420,12 +433,26 @@ void unary_bwd_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                       const void* options) {
     struct Pc { unsigned char fn; float slope; };  // shared.hpp UnaryBwdPc 镜像
     const Pc pc = *static_cast<const Pc*>(options);
+    const int32_t n = (int32_t)out[0]->numel();
+    if (pc.fn == 10) {                            // Prelu: in[3] = 斜率, 第 5 缓冲
+        void* p = bridge::get_pipeline(spirv::unarybwd, spirv::unarybwd_bytes,
+                                       10, 0, 5);
+        require(p, "unarybwd prelu pipeline");
+        const Tensor& x = *in[1];
+        const int32_t c = (int32_t)x.size(1);
+        const int32_t inner = n / int32_t(x.size(0) * c);
+        int32_t push[4] = {n, 0, c, inner};
+        const VBuf bufs[5] = {vhandle(*in[0]), vhandle(*in[1]), vhandle(*in[2]),
+                              vhandle(*out[0]), vhandle(*in[3])};
+        bridge::dispatch_bufs(p, bufs, 5, push, sizeof(push),
+                              (unsigned)((n + 255) / 256), 1, 1);
+        return;
+    }
     void* p = bridge::get_pipeline(spirv::unarybwd, spirv::unarybwd_bytes,
                                    (uint32_t)pc.fn, 0, 4);
     require(p, "unarybwd pipeline");
-    int32_t push[2] = {(int32_t)out[0]->numel(), 0};
+    int32_t push[4] = {n, 0, 0, 0};               // 尾两槽仅 FN10 读, 补零占位
     std::memcpy(&push[1], &pc.slope, sizeof(float));
-    const auto n = push[0];
     const VBuf bufs[4] = {vhandle(*in[0]), vhandle(*in[1]), vhandle(*in[2]),
                          vhandle(*out[0])};
     bridge::dispatch_bufs(p, bufs, 4, push, sizeof(push),

@@ -73,6 +73,7 @@ kernel void elementwise(device const float* a [[buffer(0)]],
     else if (op == 10) r = 1.0f / (1.0f + exp(-va));
     else if (op == 11) r = tanh(va);
     else if (op == 12) r = va / (1.0f + exp(-va));
+    else if (op == 16) r = va > 0.0f ? va : b[ob] * va;     // prelu: B=逐通道斜率
     else r = va > 0.0f ? va : as_type<float>(pc[4]) * va;   // 15 leaky(pc[4]=斜率位型)
     y[i] = r;
 }
@@ -342,7 +343,7 @@ void elementwise(Span<const Tensor*> in, Span<Tensor*> out, int op,
     pc[0] = (int)y.numel();
     pc[1] = op;
     std::memcpy(&pc[4], &alpha, sizeof(float));   // 15 leaky 的斜率位型
-    if (op <= 3) {                                // 二元: 广播步长图
+    if (op <= 3 || op == 16) {                     // 二元: 广播步长图(16 = prelu 斜率)
         Tensor b = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
         pc[2] = (int)y.dim_count();
         int64_t ca = 1, cb = 1;
@@ -422,6 +423,19 @@ void leaky_relu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                       const void* options) {
     struct LO { float slope; };                 // operators/leaky.cpp 选项镜像
     elementwise(in, out, 15, static_cast<const LO*>(options)->slope);
+}
+
+// prelu: slope 经广播图作 B 缓冲(重排为 x 秩的 (1,C,1,..) 视图)
+void prelu_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                 const void*) {
+    const Tensor& x = *in[0];
+    znn::Shape sh;
+    sh.rank = x.dim_count();
+    for (int64_t d = 0; d < sh.rank; ++d) sh.dims[d] = 1;
+    sh.dims[1] = x.size(1);
+    Tensor s4 = in[1]->reshape(sh);
+    const Tensor* ins[2] = {&x, &s4};
+    elementwise(Span<const Tensor*>(ins, 2), out, 16);
 }
 
 // ---- GEMM / linear ----
@@ -633,9 +647,14 @@ kernel void unarybwd(device const float* g [[buffer(0)]],
                      device const float* x [[buffer(1)]],
                      device const float* yo [[buffer(2)]],
                      device float* gi [[buffer(3)]],
+                     device const float* sl [[buffer(4)]],   // Prelu(fn10) 逐通道斜率
                      constant const int* pc [[buffer(8)]], uint3 tpig [[thread_position_in_grid]]) {
     const int i = (int)(tpig.x);
     if (i >= pc[0]) return;
+    if (pc[1] == 10) {                     // pc[3]=C pc[4]=inner(通道 = i/inner%C)
+        gi[i] = g[i] * (x[i] > 0.0f ? 1.0f : sl[i / pc[4] % pc[3]]);
+        return;
+    }
     gi[i] = g[i] * deriv(pc[1], x[i], yo[i], as_type<float>(pc[2]));
 }
 )MSL";
@@ -724,11 +743,21 @@ void unary_bwd_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     if (!p) p = device::pipeline(kMslUnaryBwd, "unarybwd");
     struct Pc { unsigned char fn; float slope; };  // shared.hpp UnaryBwdPc 镜像
     const Pc op = *static_cast<const Pc*>(options);
-    int pc[3] = {(int)out[0]->numel(), (int)op.fn, 0};
+    const uint32_t n = (uint32_t)out[0]->numel();
+    if (op.fn == 10) {                             // Prelu: in[3] = 斜率缓冲
+        const Tensor& x = *in[1];
+        const int32_t c = (int32_t)x.size(1);
+        int pc[5] = {(int)n, 10, 0, c, (int)(n / (x.size(0) * c))};
+        const device::MBuf bufs[5] = {mbuf(*in[0]), mbuf(*in[1]), mbuf(*in[2]),
+                                      mbuf(*out[0]), mbuf(*in[3])};
+        device::dispatch_bufs(p, bufs, 5, pc, sizeof(pc),
+                              MTLSizeMake(rup(n, 256), 1, 1), MTLSizeMake(256, 1, 1));
+        return;
+    }
+    int pc[3] = {(int)n, (int)op.fn, 0};
     std::memcpy(&pc[2], &op.slope, sizeof(float));
     const device::MBuf bufs[4] = {mbuf(*in[0]), mbuf(*in[1]), mbuf(*in[2]),
                                   mbuf(*out[0])};
-    const uint32_t n = (uint32_t)pc[0];
     device::dispatch_bufs(p, bufs, 4, pc, sizeof(pc),
                           MTLSizeMake(rup(n, 256), 1, 1), MTLSizeMake(256, 1, 1));
 }

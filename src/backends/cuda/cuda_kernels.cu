@@ -229,6 +229,25 @@ void leaky_relu_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         dptr(a), dptr(*out[0]), n, slope);
 }
 
+// prelu: 逐通道斜率(s 元素数 = 通道数); c = (i/inner)%C
+__global__ void prelu_k(const float* x, const float* s, float* y,
+                        long long n, int c, long long inner) {
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = x[i];
+    y[i] = v > 0.f ? v : s[(i / inner) % c] * v;
+}
+void prelu_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                const void*) {
+    Tensor a = in[0]->is_contiguous() ? *in[0] : in[0]->clone();
+    Tensor sp = in[1]->is_contiguous() ? *in[1] : in[1]->clone();
+    const long long n = out[0]->numel();
+    const int c = (int)a.size(1);
+    const long long inner = n / (a.size(0) * c);
+    prelu_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(
+        dptr(a), dptr(sp), dptr(*out[0]), n, c, inner);
+}
+
 void matmul_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                  const void*) {
     // 非连续视图(如反向里的转置)先材料化(GPU 原生 d2d 拷贝;
@@ -297,9 +316,15 @@ __device__ float unary_deriv_d(int fn, float x, float y, float slope) {
 }
 
 __global__ void unary_bwd_k(const float* g, const float* x, const float* y,
-                            float* gi, long long n, int fn, float slope) {
+                            float* gi, long long n, int fn, float slope,
+                            const float* ps = nullptr, int c = 0,
+                            long long inner = 0) {
     const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (fn == 10) {                              // Prelu: 逐通道斜率
+        gi[i] = g[i] * (x[i] > 0.f ? 1.f : ps[(i / inner) % c]);
+        return;
+    }
     gi[i] = g[i] * unary_deriv_d(fn, x[i], y[i], slope);
 }
 
@@ -308,6 +333,14 @@ void unary_bwd_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     struct Pc { unsigned char fn; float slope; };   // shared.hpp UnaryBwdPc 布局镜像
     const Pc pc = *static_cast<const Pc*>(options);
     const long long n = out[0]->numel();
+    if (pc.fn == 10) {                           // Prelu: in[3] = 斜率缓冲
+        const int c = (int)in[1]->size(1);
+        const long long inner = n / (in[1]->size(0) * c);
+        unary_bwd_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(
+            dptr(*in[0]), dptr(*in[1]), dptr(*in[2]), dptr(*out[0]),
+            n, 10, 0.f, dptr(*in[3]), c, inner);
+        return;
+    }
     unary_bwd_k<<<blocks(n), kBlock, 0, znn::cuda_backend::stream()>>>(dptr(*in[0]), dptr(*in[1]),
                                        dptr(*in[2]), dptr(*out[0]),
                                        n, (int)pc.fn, pc.slope);

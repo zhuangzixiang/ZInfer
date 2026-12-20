@@ -98,6 +98,43 @@ void leaky_kernel(Span<const Tensor*> in, Span<Tensor*> out, float slope) {
     }
 }
 
+// prelu: y = x>0 ? x : s_c·x。连续 NCHW 按通道分段走 Eigen SIMD;
+// 非连续视图回退 Walker 逐元素(斜率经通道下标取)
+void prelu_kernel(Span<const Tensor*> in, Span<Tensor*> out) {
+    const Tensor& x = *in[0];
+    const Tensor& s = *in[1];
+    Tensor& y = *out[0];
+    const float* sp = s.data<float>();
+    if (x.is_contiguous() && y.is_contiguous()) {
+        float* xp = x.data<float>();
+        float* yp = y.data<float>();
+        const int64_t c = x.size(1), hw = x.numel() / (x.size(0) * c);
+        const int64_t segs = x.size(0) * c;
+        // 分通道段并行(与 conv2d_eigen 同阈): 33 层×16M 元素的单线程会被
+        // 原降级链的并行 elementwise 反超(x4v3 CPU 535→696ms 踩过)
+        #pragma omp parallel for schedule(static) if (segs * hw > 65536)
+        for (int64_t seg = 0; seg < segs; ++seg) {
+            const float sc = sp[seg % c];
+            Eigen::Map<Eigen::VectorXf> xm(xp + seg * hw, int(hw));
+            Eigen::Map<Eigen::VectorXf> ym(yp + seg * hw, int(hw));
+            ym = xm.unaryExpr([sc](float v) { return v > 0.f ? v : sc * v; });
+        }
+        return;
+    }
+    const float* xp = x.data<float>();
+    float* yp = y.data<float>();
+    const int64_t c = x.size(1), inner = x.numel() / (x.size(0) * x.size(1));
+    int64_t es[8];
+    effective_strides(x, y.shape(), es);
+    Walker w;
+    for (int64_t i = 0; i < y.numel(); ++i) {
+        int64_t off = 0;
+        for (int64_t d = 0; d < y.dim_count(); ++d) off += w.idx[d] * es[d];
+        yp[i] = xp[off] > 0.f ? xp[off] : sp[(i / inner) % c] * xp[off];
+        w.advance(y.shape());
+    }
+}
+
 void binary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float)) {
     const Tensor& a = *in[0];
     const Tensor& b = *in[1];
@@ -168,6 +205,13 @@ static void unary_bwd_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> 
     const float* xp = x.data<float>();
     const float* yp = y.data<float>();
     float* ip = gi.data<float>();
+    if (pc.fn == UnaryBwd::Prelu) {              // in[3] = 逐通道斜率
+        const float* sp = in[3]->data<float>();
+        const int64_t c = x.size(1), inner = x.numel() / (x.size(0) * c);
+        for (int64_t i = 0; i < gi.numel(); ++i)
+            ip[i] = gp[i] * (xp[i] > 0.f ? 1.f : sp[(i / inner) % c]);
+        return;
+    }
     for (int64_t i = 0; i < gi.numel(); ++i) {
         ip[i] = gp[i] * unary_deriv(pc.fn, xp[i], yp[i], pc.slope);
     }

@@ -246,6 +246,8 @@ public:
     static Tensor silu   (const Tensor& x);
     // 泄漏整流: y = x>0 ? x : slope·x(Real-ESRGAN/DeblurGAN 系激活)
     static Tensor leaky_relu(const Tensor& x, float slope = 0.01f);
+    // 参数整流: leaky 的逐通道对称件, slope 元素数 = x 通道数(dim 1)
+    static Tensor prelu(const Tensor& x, const Tensor& slope);
     static Tensor softmax(const Tensor& x, int64_t dim = -1);
 };
 

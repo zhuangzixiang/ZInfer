@@ -58,6 +58,8 @@ void main() {
     } else if (OP == 13 || OP == 14) {   // 二元广播加 + 激活(卷积尾声单派发)
         const float v = va + b[ob];
         y[i] = (OP == 13) ? (v > 0.0 ? v : 0.0) : v / (1.0 + exp(-v));
+    } else if (OP == 16) {              // prelu: B = 逐通道斜率(维 1 广播)
+        y[i] = va > 0.0 ? va : b[ob] * va;
     } else {
         y[i] = unary_op(va);   // 一元: B 占位
     }

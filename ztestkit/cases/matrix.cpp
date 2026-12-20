@@ -959,6 +959,44 @@ ZTK_CASE(grad_leaky, true) {
     check(ok, "grad leaky oracle");
 }
 
+ZTK_CASE(prelu, true) {
+    // 前向 oracle + 双输入梯度(dx 解析 / dslope 通道求和)对拍
+    Tensor x = Tensor::randn({2, 7, 5, 6}, 91);
+    Tensor sl = Tensor::mul(Tensor::randn({7}, 92), Tensor::full({7}, 0.5f));
+    Tensor g = Tensor::randn({2, 7, 5, 6}, 93);
+    Tensor y = Activator::prelu(x, sl);
+    const float* xp = x.data<float>();
+    const float* sp = sl.data<float>();
+    const float* yp = y.data<float>();
+    const float* gp = g.data<float>();
+    bool ok = true;
+    const int64_t inner = 5 * 6;
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const double want = xp[i] > 0 ? xp[i] : sp[(i / inner) % 7] * xp[i];
+        ok = ok && std::abs(yp[i] - want) < 1e-6;
+    }
+    check(ok, "prelu forward oracle");
+    x.requires_grad(true);
+    sl.requires_grad(true);
+    Tensor loss = Tensor::sum(Tensor::sum(Tensor::sum(Tensor::sum(
+        Tensor::mul(Activator::prelu(x, sl), g), 3), 2), 1), 0);
+    loss.backward();
+    bool okx = true, oks = true;
+    double ds[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const int64_t c = (i / inner) % 7;
+        const double dx = gp[i] * (xp[i] > 0 ? 1.0 : sp[c]);
+        okx = okx && std::abs(x.grad().data<float>()[i] - dx) < 1e-5;
+        if (xp[i] < 0) ds[c] += double(gp[i]) * xp[i];
+    }
+    for (int c = 0; c < 7; ++c)
+        oks = oks && std::abs(sl.grad().data<float>()[c] - ds[c]) < 1e-4;
+    check(okx, "prelu dx oracle");
+    check(oks, "prelu dslope oracle");
+    Tensor yd = Activator::prelu(x.to_device(ztk_dev), sl.to_device(ztk_dev));
+    cmp("prelu fwd cpu-vs-dev", y, back(yd), 1e-5f);
+}
+
 // 二元+广播链: mul 广播反传(grad_bcast 路径)
 ZTK_CASE(grad_broadcast, true) {
     auto run = [](Device d) {
