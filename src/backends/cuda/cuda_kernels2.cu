@@ -394,6 +394,159 @@ __global__ void conv2d_k(const float* x, const float* w, const float* b, float* 
     y[i] = conv_tail(acc, b, int(oc), act);
 }
 
+// ---- 3×3 密集卷积 implicit GEMM 寄存器块内核(VK conv_tile 的 CUDA 同构) ----
+// 免全局 im2col 物化(im2col 路径每层搬 151MB, 34 层 x4v3 ≈10GB, TF32/FP16
+// 均无收益 = 搬运墙铁证)。线程块 32×8(行 = warp), 工作组算 32 通道 × 128
+// 空间位置的输出块, 每线程持 4×4 寄存器累加块; K = 输入通道 × 9 抽头, 每步
+// 一个通道的 9 抽头经共享双缓冲喂寄存器, 4 组寄存器轮转预取。累加次序与
+// VK 同构(通道外层/抽头内层), 越界一律钳制下标 + 置零, 稳态循环无分支。
+// 尾部偏置+激活直接写出。步幅/填充任意, 膨胀恒 1, groups 恒 1(host 路由)。
+#define CT_TM 4
+#define CT_TN 4
+#define CT_TAPS 9
+#define CT_BM (8 * CT_TM)      // 32 通道
+#define CT_BN (32 * CT_TN)     // 128 空间位置
+#define CT_NAS 2               // (32*9+255)/256 每线程权重槽数
+#define CT_NSLOT 5             // (128*9+255)/256 每线程输入槽数
+#define CT_SLOTS (CT_NAS + CT_NSLOT)
+__global__ void __launch_bounds__(256, 4)
+conv_tile3x3_k(const float* __restrict__ x, const float* __restrict__ wt,
+               const float* __restrict__ bs, float* __restrict__ y,
+               int n, int c, int h, int w, int o, int ho, int wo,
+               int sh, int sw, int ph, int pw, int act, int has_bias) {
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int lr = threadIdx.y, lc = threadIdx.x;
+    const int bn = blockIdx.z;
+    const int oc0 = blockIdx.y * CT_BM, pos0 = blockIdx.x * CT_BN;
+    const int spatial = ho * wo;
+    const int pj = tid % CT_BN;                  // 本线程装载的块内位置
+    const int tr = tid / CT_BN, step = 2;        // 轮转到的抽头槽位(tr∈{0,1})
+    const bool pos_ok = pos0 + pj < spatial;
+    int base_row = 0, base_col = 0;              // 输入窗口左上角(可为负)
+    if (pos_ok) {
+        const int hpo = (pos0 + pj) / wo, wpo = (pos0 + pj) - hpo * wo;
+        base_row = hpo * sh - ph;
+        base_col = wpo * sw - pw;
+    }
+    const int64_t plane = (int64_t)bn * c * h * w;
+    __shared__ float4 sAv[2][CT_TAPS + 1][CT_BM / 4];   // 权重块 [抽头][通道]
+    __shared__ float4 sBv[2][CT_TAPS + 1][CT_BN / 4];   // 输入块 [抽头][位置]
+    // 多出的末行是废弃行: 越界槽写进去, 免分支
+    // 权重槽(线程序号 → 抽头主序): 行偏移钳制在组内, 读后由装载守卫置零
+    int arow[CT_NAS];
+    #pragma unroll
+    for (int k = 0; k < CT_NAS; ++k) {
+        const int e = tid + k * 256;
+        int row = oc0 + e % CT_BM;
+        row = row < o ? row : o - 1;
+        arow[k] = e < CT_BM * CT_TAPS ? row * (c * CT_TAPS) + e / CT_BM : 0;
+    }
+    // 输入槽: 偏移/有效性循环外一次算好(偏移钳制在图像内, 读后置 0)
+    int xoff[CT_NSLOT];
+    bool xval[CT_NSLOT];
+    #pragma unroll
+    for (int k = 0; k < CT_NSLOT; ++k) {
+        const int e = tr + k * step;
+        const int ih = base_row + e / 3;
+        const int iw = base_col + e % 3;
+        xval[k] = e < CT_TAPS && pos_ok && ih >= 0 && ih < h && iw >= 0 && iw < w;
+        xoff[k] = (ih < 0 ? 0 : (ih >= h ? h - 1 : ih)) * w
+                + (iw < 0 ? 0 : (iw >= w ? w - 1 : iw));
+    }
+
+    // 装第 LI 步(K 步 = 输入通道): 权重按预算行偏移, 输入按预算像素偏移;
+    // 步号 ≥ K 时钳位重读但权重置零 → 多算的步不贡献累加
+#define ZNN_LOAD(LI, RL)                                                       \
+    {                                                                          \
+        const int li = min(LI, c - 1);                                         \
+        const int64_t xb = plane + (int64_t)li * h * w;                        \
+        const int64_t wb = (int64_t)li * CT_TAPS;                              \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NAS; ++k)                                       \
+            RL[k] = (LI) < c ? __ldg(wt + wb + arow[k]) : 0.f;                 \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NSLOT; ++k) {                                   \
+            const float r = __ldg(x + xb + xoff[k]);                           \
+            RL[CT_NAS + k] = xval[k] ? r : 0.f;                                \
+        }                                                                      \
+    }
+    // 寄存器组写入共享块: 权重槽 → (抽头, 通道), 输入槽 → (抽头, 位置)
+#define ZNN_STORE(RS, SB)                                                      \
+    {                                                                          \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NAS; ++k) {                                     \
+            const int e = min(tid + k * 256, CT_BM * CT_TAPS), oc = e % CT_BM; \
+            (&sAv[SB][e / CT_BM][oc >> 2].x)[oc & 3] = RS[k];                  \
+        }                                                                      \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NSLOT; ++k)                                     \
+            (&sBv[SB][min(tr + k * step, CT_TAPS)][pj >> 2].x)[pj & 3]         \
+                = RS[CT_NAS + k];                                              \
+    }
+    // 累加第 Q 步: 每线程 4 通道 × 4 位置的外积, a/b 从共享块 vec4 读
+#define ZNN_MAC(Q, CB)                                                         \
+    {                                                                          \
+        _Pragma("unroll")                                                      \
+        for (int t = 0; t < CT_TAPS; ++t) {                                    \
+            float a[CT_TM], b[CT_TN];                                          \
+            const float4 va = sAv[CB][t][lr];                                  \
+            a[0] = va.x; a[1] = va.y; a[2] = va.z; a[3] = va.w;                \
+            const float4 vb = sBv[CB][t][lc];                                  \
+            b[0] = vb.x; b[1] = vb.y; b[2] = vb.z; b[3] = vb.w;                \
+            _Pragma("unroll")                                                  \
+            for (int u = 0; u < CT_TM; ++u)                                    \
+                _Pragma("unroll")                                              \
+                for (int v = 0; v < CT_TN; ++v)                                \
+                    acc[u][v] += a[u] * b[v];                                  \
+        }                                                                      \
+    }
+#define ZNN_STEP(Q, CB, RS, LI, RL)                                            \
+    {                                                                          \
+        ZNN_MAC(Q, CB)                                                         \
+        ZNN_STORE(RS, 1 - (CB))                                                \
+        ZNN_LOAD(LI, RL)                                                       \
+        __syncthreads();                                                       \
+    }
+
+    float acc[CT_TM][CT_TN];
+    #pragma unroll
+    for (int i = 0; i < CT_TM; ++i)
+        #pragma unroll
+        for (int j = 0; j < CT_TN; ++j) acc[i][j] = 0.f;
+
+    // 序言: 前 4 步装进 4 组寄存器, 第 0 步写入共享块 0; DEPTH=4 手写展开
+    float r0[CT_SLOTS], r1[CT_SLOTS], r2[CT_SLOTS], r3[CT_SLOTS];
+    ZNN_LOAD(0, r0)
+    ZNN_LOAD(1, r1)
+    ZNN_LOAD(2, r2)
+    ZNN_LOAD(3, r3)
+    ZNN_STORE(r0, 0)
+    __syncthreads();
+    for (int q = 0; q < c; q += 4) {
+        ZNN_STEP(q, q & 1, r1, q + 4, r0)
+        ZNN_STEP(q + 1, (q + 1) & 1, r2, q + 5, r1)
+        ZNN_STEP(q + 2, (q + 2) & 1, r3, q + 6, r2)
+        ZNN_STEP(q + 3, (q + 3) & 1, r0, q + 7, r3)
+    }
+
+    const int orow = oc0 + CT_TM * lr;         // 本线程首个输出通道
+    #pragma unroll
+    for (int i = 0; i < CT_TM; ++i) {
+        const int oc = orow + i;
+        #pragma unroll
+        for (int j = 0; j < CT_TN; ++j) {
+            const int p = pos0 + CT_TN * lc + j;
+            if (oc < o && p < spatial) {
+                float v = acc[i][j];
+                if (has_bias) v += __ldg(bs + oc);
+                y[((int64_t)bn * o + oc) * spatial + p] =
+                    act == 1 ? fmaxf(v, 0.f)
+                             : act == 2 ? v / (1.f + __expf(-v)) : v;
+            }
+        }
+    }
+}
+
 // NCHW im2col: adjacent threads visit adjacent spatial positions. Columns
 // are [N, C*KH*KW, HO*WO], allowing W*col to write NCHW directly.
 __global__ void im2col_k(const float* x, float* col,
@@ -541,6 +694,21 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
             N, C, H, W, O, KH, KW, HO, WO,
             o->stride[0], o->stride[1], o->pad[0], o->pad[1],
             o->dilation[0], o->dilation[1], G, act);
+        return;
+    }
+    // 3×3 密集隐式 GEMM: 免 im2col 物化(ZNN_CUDA_CONV_TILE=0 回退对照)
+    static const bool tile_off = std::getenv("ZNN_CUDA_CONV_TILE") != nullptr
+        && std::string(std::getenv("ZNN_CUDA_CONV_TILE")) == "0";
+    if (!tile_off && KH == 3 && KW == 3
+        && o->dilation[0] == 1 && o->dilation[1] == 1) {
+        const unsigned sp_blocks = static_cast<unsigned>((int64_t(HO) * WO + CT_BN - 1) / CT_BN);
+        dim3 grid(sp_blocks, static_cast<unsigned>((O + CT_BM - 1) / CT_BM),
+                  static_cast<unsigned>(N));
+        conv_tile3x3_k<<<grid, dim3(32, 8), 0, znn::cuda_backend::stream()>>>(
+            dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
+            N, C, H, W, O, HO, WO,
+            o->stride[0], o->stride[1], o->pad[0], o->pad[1],
+            act, bias ? 1 : 0);
         return;
     }
 
