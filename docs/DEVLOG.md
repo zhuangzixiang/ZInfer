@@ -1224,3 +1224,35 @@ Tier-0/1, 库零膨胀:
 
 评分 8/10: 计划内零超纲(全 Tier-0/1, ZMK 净 +300 行换来 P0+P1 模型面), 扣分在
 转换器消费链的陈旧部署(DLL/老快照/LINK_ONLY)三连坑各花一轮排查。
+
+## [41] P1-1b Resize 全域精确化 + P1-2 NAFNet-w32 四后端 + 两个 VK 内核修复
+
+接 [40] 的两项下一步(用户令"完成所有下一步任务"):
+
+- **Resize 边缘精确化**(ZMK 2916c24): replicate 垫边 f+1(slice 首末行/列各一
+  份, cat 重复引用 p 次)+6D 零填掩码+depthwise conv(2f+3)² pad=0+中心裁 f²-1,
+  与 torch 夹边双线性**全域逐位精确**(数值验证 2.4e-7)。x4v3 四后端全域
+  err=2.71e-3, 2px ring 消失。
+- **NAFNet-w32 接入**(ZMK 2916c24/6b65bf1): ONNX 映射
+  LayerNormalization→原生 layernorm / ReduceMean→mean 链(opset13 axes 输入+旧
+  属性双源)/ GlobalAveragePool→mean(dim3)+mean(dim2) / Transpose→选择排序式
+  成对交换链; Slice 开区间端按静态形状表归一; 转换器 f32 选项(权重精确存储)。
+  架构重建要点: NAFNetLocal 的 TLSC 池化在 kernel=1.5H≥H 恒退化全局 → 训练
+  尺寸下普通 NAFNet 数学等价; SimpleGate 用构造期静态切分免动态 chunk 链
+  (Shape/Gather/Div 非常量 Slice 转换器不吃)。
+  **NAFNet-GoPro-width32 四后端**: F32 权重 err CPU 1.8e-6 / CUDA 2.6e-6 /
+  VK 2.5e-6 / Metal 8.3e-7; F16(默认) 1% 相对 = fp16 权重 36 块深链量级,
+  63.7MB→31.8MB。
+- **fix(vulkan) LN 65535 行限**(70b16bf): 末维快路径把行放 grid Y 轴(上限
+  65535), 256² 输入 65536 行越界出垃圾 —— NAFNet stage0 LN 暴露, 尺寸扫描
+  224²好/256²坏定位; 行号改走工作组 X 轴(上限 2³¹), 本地 256 线程协作不变。
+- **fix(vulkan) split-K 段内奇偶**(86a319d): 共享块奇偶用绝对 (q&1), 段起点
+  qLo=seg·cs 为奇数时段内首步读错块; ks=2 时 cs=cg/2 恒偶**偶然正确**掩盖了
+  B1 缺陷, B1 上线只过 ztestkit 未跑 yolo E2E 对拍(输出 2/3 err 3.4!)。
+  改段内相对序 (q-qLo)&1 后 yolo VK 默认/强制 2-8 段全干净, split-K 性能
+  保留(median 1.31ms)。
+- Mac 同步后 ztestkit 1355 绿, x4v3/NAFNet Metal 均复验。
+
+评分 7/10: 交付完整(两模型四后端+两内核修复), 但两个 VK bug 都是 B1/历史
+债——"ztestkit 绿"不等于"E2E 数值对", 以后涉及内核行为的块必须补真实模型
+E2E 对拍再收工。
