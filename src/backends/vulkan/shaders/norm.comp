@@ -27,8 +27,8 @@ shared float sm[256];
 shared float sv[256];
 
 void ln_row() {
-    const int r = int(gl_GlobalInvocationID.y);
-    if (r >= pc.rows) return;
+    const int r = int(gl_WorkGroupID.x);          // 行号=工作组 X 轴(上限 2^31):
+    if (r >= pc.rows) return;                     // 全局 Y 上限 65535, 256² 即 65536 行越界;
     const int lid = int(gl_LocalInvocationID.x);
     const int base = r * pc.d;
     float lsum = 0.0, lsq = 0.0;

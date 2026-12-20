@@ -738,7 +738,9 @@ void layer_norm_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out
             (int32_t)rows, (int32_t)d, 0, 0, (float)o->eps, 0.f, 0};
         const VBuf bufs[6] = {vhandle(x), vhandle(*in[1]), vhandle(*in[2]),
                               vhandle(x), vhandle(x), vhandle(*out[0])};
-        bridge::dispatch_bufs(p, bufs, 6, &pc, sizeof(pc), 1, (unsigned)rows, 1);
+        // 行号在 X 轴(norm.comp ln_row 读 gl_GlobalInvocationID.x):
+        // Y/Z 网格上限 65535, 256² 输入即 65536 行, 旧 (1,rows,1) 派发越界出垃圾
+        bridge::dispatch_bufs(p, bufs, 6, &pc, sizeof(pc), (unsigned)rows, 1, 1);
         return;
     }
     int64_t D = x.size(dim), inner = 1, groups = 1;
