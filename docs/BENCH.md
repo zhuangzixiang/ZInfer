@@ -1320,3 +1320,42 @@ graph0 306 差 2.8× —— graph 引擎是主力); NAFNet graph0 89.9 比默认
 异常 → backward 中途抛出泄漏全局梯度状态 → 后续 432+ 用例连锁崩 —— 梯度
 规则写错会伪装成框架级故障; (b) Mac 高载时 ssh 轮询假挂(detached+log 轮询
 解), 计算本身正常。
+
+## [P2] 非-FP16 全后端第二轮: 广播里程计 + conv_tile3x3(2026-12-21, ZInfer 3533bf5+2f8bb41)
+
+**背景**: 用户定调 FP16 一律不做(存储/计算均否)。真分布归因(x4v3 CPU):
+conv 212ms / add 1024² 52 / prelu 51 / resize 掩码 mul 45 —— elementwise 三项
+占 40%, 全部非内核墙而是**索引/映射开销**: (a) add 走 propagate 的逐行
+Eigen 窄映射, C=3 时构造开销淹没 SIMD(55ms/3.1M 元素=0.7GB/s); (b) 6D 广播
+mul 走逐元素全秩索引 Walker(24ms); (c) dnnl conv JIT 已带 blocked+多线程,
+钉 nhwc 的直连内核反而慢于"blocked 内核+reorder"(SRCANY/DSTANY 实验开关
+留档, E2E ~1.5% 不显著)。
+
+**机制**(块一, ~100 行): binary_broadcast_fast —— y 连续时外层里程计增量
+推进偏移+内层连续段(一侧连续/另一侧连续或常量广播), add/sub/mul CPU 槽位
+先于 oneDNN binary; propagate add/mul C≤8/标量走行内标量内层; ConvPlan 加
+ZNN_CPU_CONV_ALGO=winograd|auto + SRCANY/DSTANY 实验开关(Winograd f32 此
+形态无收益, 直卷 ~6.2ms/层=天花板)。
+
+**机制**(块二, ~170 行): conv_tile3x3_k —— VK conv_tile 的 CUDA 同构移植
+(32×8 块, 4×4 寄存器累加, 9 抽头编译期展开, 共享双缓冲 4 组预取), 免
+151MB/层 im2col 物化。ZNN_CUDA_CONV_TILE=0 对照。
+
+**E2E(median, 交错 A/B)**: x4v3 CPU **427→283**(−34%, 累计两轮) /
+CUDA **21.8→17.5**(−19.7%) / VK 14.0→13.4(零改动, 窗口波动) ;
+add 52→3.0ms, mul6D 24→5.9ms, prelu 51→35ms。NAFNet CPU 195 持平(构成
+1×1/LN/GAP, 无对应形态), CUDA 9.0 持平。err 全部不变(x4v3 3.07e-3)。
+
+**陈旧 DLL 事故**: ec96bb4 的 propagate prelu 实已生效(427→365), 当时
+"428 持平"结论系 runs 目录旧 znn.dll 假象 —— verify-converter/Release 的
+znn.dll 是独立陈旧链, 拷贝部署必须从 build-dll 取。ztestkit 1978 与基线
+持平(3 失败=optimizer_resume 环境预存, stash 对照确认)。
+
+**弃案存档**: (a) conv+prelu 尾融合 —— prelu 单独节点与 conv 尾遍历内存
+流量相同, CPU 净收益仅 ~6ms 节点开销, 不值得图格式变更; (b) packed 1×1
+sgemm 直通 —— dn::sgemm 单线程且慢于 conv JIT(0.88 vs 0.45ms/call 实测),
+回退; 真解是 dnnl matmul 原语+post_ops(报价 ~40 行, NAFNet −10% 在案)。
+
+**剩余墙**: x4v3 CPU conv 207ms(73%, oneDNN f32 天花板)/CUDA 17.5 中
+conv~7ms+host 侧 ~10ms(事件表为异步提交侧不可分解, nsys 空表); resize
+13 节点链 CPU ~25ms —— resize_linear 原生算子报价(~400 行 4 后端)在案待批。

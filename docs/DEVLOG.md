@@ -1298,3 +1298,24 @@ Metal 路由 A/B: x4v3 default 即优; NAFNet graph0 再 −10%(记录未定死)
 
 评分 8/10: 三批连发(N1 折叠/P1 prelu/路由 A/B)全部一次收敛, 扣分在
 dslope 错维一轮 459 失败的排查与 Mac 假挂。
+
+## [44] 2026-12-21 非-FP16 全后端第二轮: 归因修正与两块落地
+
+方法论上的关键修正: 前一轮"ec96bb4 持平 428ms"的结论被陈旧 DLL 污染 ——
+重新对拍发现 runs 目录的 znn.dll 来自 verify-converter 的独立旧链, propagate
+prelu 其实已把 427 打到 365。教训升级: **dll 部署永远只认 build-dll 单一
+来源, 中转目录(verify-converter/Release)是平行世界**。
+
+第二个归因修正: 一开始把 CPU elementwise 慢归咎于"OMP 缺失"(dumpbin 选项
+写错得出假阴性), 实因是 C=3 窄通道的 Eigen 逐行映射构造开销与 6D 广播的
+全秩索引 Walker。工具要先用对再下结论(dumpbin -dependents 而非 /DEPENDS)。
+
+第三个是"想当然的快路径": packed 1×1 直通 sgemm —— dn::sgemm 不并行且
+慢于 conv JIT 一倍, 上线即反超(NAFNet 195→228), 一轮 profile 定位后果断
+回退。E2E 数字不会陪你演戏, 反直觉就回到事件表。
+
+教训: (a) 部署链单一来源; (b) 诊断工具先验正确性; (c) "理论上更快"的路径
+必须先隔离探针再上线, 尤其替代成熟库路径时。
+
+评分 7/10: 两块均一次收敛(x4v3 CPU −34% 累计 / CUDA −19.7%), 但 1×1
+sgemm 白白烧了一轮 build+profile, 且开局被陈旧 DLL 的假持平带偏了半轮。
