@@ -1279,3 +1279,22 @@ unifp@640 39.3-40.0 → 40.3-40.8(**+2%, 已知代价**: 其 80² dense 卷积
 im2col+MPSGEMM 本快于 graph)。试过 area≤4096 形状门: unet 收益缩到 −7%
 (decoder 128² 卷积是获益主力), 无单调形状门能兼得 —— 取大舍小。
 ztestkit 1349 ALL GREEN。
+
+## [N1] 转换器 Transpose+LN+Transpose 折叠(2026-12-20) — NAFNet CPU −75% / VK −48% / CUDA −32% / Metal −30%
+
+**归因**(ZNN_PROFILE_FILE 每算子 + Metal ZNN_METAL_PROFILE 逐算子 GPU 上界):
+NAFNet-w32@256 CPU 767ms 中派发器可见仅 143ms —— **81% 是 transpose 视图材料化拷贝**
+(144 个 NHWC 包裹 transpose→clone, 不走派发器 profile 不到); Metal stridedcopy 17%
++ 91 万次/run buffer 分配。根因: 通道 LN 的 ONNX 导出形 = Transpose+LN(dim=-1)+Transpose。
+
+**机制**(ZMK onnx.cpp ~60 行, 0 新内核): 节点循环后识别全排列分解固定形
+tp(1,2)+tp(2,3) → layernorm(-1) → tp(1,3)+tp(2,3), 合成原生 layernorm(dim=1),
+链 5 节点→1 节点(旧链尾改名再标死, 免同名误删折叠产物 —— 踩过)。
+
+**E2E(会话口径 median)**: NAFNet-w32@256 CPU 767→**194ms** / CUDA 12.9→**8.8** /
+VK 19.8→**10.3** / Metal 141→**98.7**; Metal stridedcopy 19.3→1.8ms, allocs/run
+909k→714k。数值不变(F32 err 1.2-2.7e-6); smoke/x4v3 重转零回归。
+
+**剩余分布**(折叠后): conv CPU 67% / CUDA 80% / VK 40% / Metal 67%; 次大头 =
+x4v3 的 PRelu 五节点降级链(CPU 55% / Metal 45% / VK 元素链显著, CUDA 仅 1ms) ——
+原生 prelu(通道斜率) 报价在案待批。
