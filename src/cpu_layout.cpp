@@ -149,14 +149,32 @@ bool CpuLayout::propagate(const char* op,Span<const Tensor*> in,Tensor& y,const 
         const float* xp=read(x);const float* bp=read(b);float* yp=write(y);
         // Vectorize NHWC channel/scalar broadcasts without per-element index branches.
         if(channel || b.numel()==1 || (same && packed)) {
-            #pragma omp parallel for if(N*C*S>4096)
-            for(int64_t i=0;i<N*S;++i) {
-                Eigen::Map<const Eigen::ArrayXf> src(xp+i*C,C);
-                Eigen::Map<Eigen::ArrayXf> dst(yp+i*C,C);
-                if(b.numel()==1) {if(mul)dst=src*bp[0];else dst=src+bp[0];}
-                else {
-                    Eigen::Map<const Eigen::ArrayXf> rhs(bp+(channel?0:i*C),C);
-                    if(mul)dst=src*rhs;else dst=src+rhs;
+            // 小通道/标量广播: 行内标量内层循环。C=3 时逐行 Eigen 窄映射的
+            // 构造开销淹没 SIMD(1024² 实测 55ms), 标量循环反而贴内存带宽。
+            if(C<=8 || b.numel()==1) {
+                const float bv=bp[0];
+                #pragma omp parallel for if(N*C*S>4096)
+                for(int64_t i=0;i<N*S;++i) {
+                    const float* xr=xp+i*C;float* yr=yp+i*C;
+                    if(b.numel()==1) {
+                        if(mul)for(int64_t c=0;c<C;++c)yr[c]=xr[c]*bv;
+                        else   for(int64_t c=0;c<C;++c)yr[c]=xr[c]+bv;
+                    } else {
+                        const float* br=bp+(channel?0:i*C);
+                        if(mul)for(int64_t c=0;c<C;++c)yr[c]=xr[c]*br[c];
+                        else   for(int64_t c=0;c<C;++c)yr[c]=xr[c]+br[c];
+                    }
+                }
+            } else {
+                #pragma omp parallel for if(N*C*S>4096)
+                for(int64_t i=0;i<N*S;++i) {
+                    Eigen::Map<const Eigen::ArrayXf> src(xp+i*C,C);
+                    Eigen::Map<Eigen::ArrayXf> dst(yp+i*C,C);
+                    if(b.numel()==1) {if(mul)dst=src*bp[0];else dst=src+bp[0];}
+                    else {
+                        Eigen::Map<const Eigen::ArrayXf> rhs(bp+(channel?0:i*C),C);
+                        if(mul)dst=src*rhs;else dst=src+rhs;
+                    }
                 }
             }
         } else {

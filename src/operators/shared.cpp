@@ -61,6 +61,49 @@ struct Walker {
     }
 };
 
+// 广播二元快速路径: y 连续时以"外层里程计增量推进偏移 + 内层连续段"取代
+// 逐元素的全秩索引乘加(6D 广播 mul 每元素 6 次乘加, Resize 线性分解实测 25ms)。
+// 内层段只认 a/b 一侧连续、另一侧连续或广播为常量; 其余形态交还 Walker。
+// 同形连续三方留给 dnnl/Eigen 既有快路, 这里只收广播/视图形态。
+bool binary_broadcast_fast(const Tensor& a, const Tensor& b, const Tensor& y,
+                           float (*fn)(float, float)) {
+    if (!y.is_contiguous() || y.dim_count() == 0 || y.dim_count() > 8
+        || y.dtype() != DType::F32 || a.dtype() != DType::F32 || b.dtype() != DType::F32)
+        return false;
+    if (a.is_contiguous() && b.is_contiguous() && a.shape() == b.shape()
+        && a.shape() == y.shape())
+        return false;
+    const int64_t rank = y.dim_count();
+    int64_t sa[8], sb[8], dims[8];
+    effective_strides(a, y.shape(), sa);
+    effective_strides(b, y.shape(), sb);
+    for (int64_t d = 0; d < rank; ++d) dims[d] = y.size(d);
+    const int64_t as = sa[rank - 1], bs = sb[rank - 1];
+    const bool ac = as == 1, bc = bs == 1, ab = as == 0, bb = bs == 0;
+    if (!(ac || ab) || !(bc || bb) || (ab && bb)) return false;
+    const int64_t run = dims[rank - 1];
+    const int64_t outer = y.numel() / (run ? run : 1);
+    const float* ap = a.data<float>();
+    const float* bp = b.data<float>();
+    float* yp = y.data<float>();
+    int64_t idx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t oa = 0, ob = 0;
+    for (int64_t i = 0; i < outer; ++i) {
+        const float* ar = ap + oa;
+        const float* br = bp + ob;
+        float* yr = yp + i * run;
+        if (ac && bc)      for (int64_t k = 0; k < run; ++k) yr[k] = fn(ar[k], br[k]);
+        else if (ac) { const float v = br[0]; for (int64_t k = 0; k < run; ++k) yr[k] = fn(ar[k], v); }
+        else         { const float v = ar[0]; for (int64_t k = 0; k < run; ++k) yr[k] = fn(v, br[k]); }
+        for (int64_t d = rank - 2; d >= 0; --d) {
+            oa += sa[d]; ob += sb[d]; ++idx[d];
+            if (idx[d] < dims[d]) break;
+            oa -= sa[d] * dims[d]; ob -= sb[d] * dims[d]; idx[d] = 0;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void unary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float)) {
@@ -135,10 +178,16 @@ void prelu_kernel(Span<const Tensor*> in, Span<Tensor*> out) {
     }
 }
 
+bool binary_broadcast_run(Span<const Tensor*> in, Span<Tensor*> out,
+                          float (*fn)(float, float)) {
+    return binary_broadcast_fast(*in[0], *in[1], *out[0], fn);
+}
+
 void binary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float)) {
     const Tensor& a = *in[0];
     const Tensor& b = *in[1];
     Tensor& y = *out[0];
+    if (binary_broadcast_fast(a, b, y, fn)) return;
     const float* ap = a.data<float>();
     const float* bp = b.data<float>();
     float* yp = y.data<float>();

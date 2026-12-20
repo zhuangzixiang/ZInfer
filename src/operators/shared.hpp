@@ -24,6 +24,8 @@ void leaky_kernel(Span<const Tensor*> in, Span<Tensor*> out, float slope);
 // prelu: in[1] = 逐通道斜率(元素数 = x 通道数)
 void prelu_kernel(Span<const Tensor*> in, Span<Tensor*> out);
 void binary_kernel(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float));
+// 广播二元连续快速路径(y 连续, 内层段一侧连续/另一侧连续或常量): 命中执行并返回 true
+bool binary_broadcast_run(Span<const Tensor*> in, Span<Tensor*> out, float (*fn)(float, float));
 
 // ---- CPU 快速内核(kernels[CPU] 槽位用): 连续+无广播走 Eigen SIMD,
 //      否则内部回退到朴素路径 ----

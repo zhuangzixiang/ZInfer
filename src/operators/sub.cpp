@@ -11,6 +11,7 @@ static void sub_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, c
 
 static void sub_cpu(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
                         const void* o) {
+    if (binary_broadcast_run(in, out, [](float a, float b) { return a - b; })) return;
     if (!onednn::binary(in, out, (int)dnnl_binary_sub)) {
         sub_ref(c, in, out, o);
     }

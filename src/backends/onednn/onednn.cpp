@@ -322,7 +322,8 @@ struct ConvPlan {
         int rank=4;
         if(o.groups>1){rank=5;wd[0]=o.groups;wd[1]=w.size(0)/o.groups;for(int i=1;i<4;++i)wd[i+1]=w.size(i);}
         else for(int i=0;i<4;++i)wd[i]=w.size(i);
-        if(dn::md_tag(&xa.p,4,xd,dnnl_f32,layout_y?dnnl_nhwc:dnnl_format_tag_any)!=dnnl_success
+        if(dn::md_tag(&xa.p,4,xd,dnnl_f32,
+                      (layout_y&&!std::getenv("ZNN_CPU_CONV_SRCANY"))?dnnl_nhwc:dnnl_format_tag_any)!=dnnl_success
            ||dn::md_tag(&wa.p,rank,wd,dnnl_f32,dnnl_format_tag_any)!=dnnl_success
            ||dn::md_tag(&ya.p,4,yd,dnnl_f32,dnnl_format_tag_any)!=dnnl_success)return false;
         if(has_bias) {
@@ -333,8 +334,22 @@ struct ConvPlan {
         if(o.activation!=ConvActivation::None&&!attr)return false;   // 符号缺失: 让位回退路径
         dnnl_dim_t st[2]={o.stride[0],o.stride[1]},di[2]={o.dilation[0]-1,o.dilation[1]-1},pad[2]={o.pad[0],o.pad[1]};
         layout_y=CpuLayout::enabled();
-        if(dn::conv_pd(&pd.p,eng.p,dnnl_forward_inference,dnnl_convolution_direct,
-            xa.p,wa.p,has_bias?ba.p:nullptr,layout_y?ys:ya.p,st,di,pad,pad,attr)!=dnnl_success)return false;
+        // 实验开关: ZNN_CPU_CONV_ALGO=winograd|auto(JIT 直卷外另择算法提示),
+        // ZNN_CPU_CONV_DSTANY=1(dst 放开 any, oneDNN 自选 blocked 后 reorder 回 NHWC)。
+        // 非 direct 提示建 pd 失败时回退 direct, 不让计划层承担算法可用性。
+        dnnl_alg_kind_t alg=dnnl_convolution_direct;
+        if(const char* am=std::getenv("ZNN_CPU_CONV_ALGO")) {
+            if(!std::strcmp(am,"winograd"))alg=dnnl_convolution_winograd;
+            else if(!std::strcmp(am,"auto"))alg=dnnl_convolution_auto;
+        }
+        const bool dst_any=layout_y&&std::getenv("ZNN_CPU_CONV_DSTANY")!=nullptr;
+        if(dn::conv_pd(&pd.p,eng.p,dnnl_forward_inference,alg,
+            xa.p,wa.p,has_bias?ba.p:nullptr,(layout_y&&!dst_any)?ys:ya.p,st,di,pad,pad,attr)!=dnnl_success){
+            if(alg==dnnl_convolution_direct&&!dst_any)return false;
+            alg=dnnl_convolution_direct;
+            if(dn::conv_pd(&pd.p,eng.p,dnnl_forward_inference,alg,
+                xa.p,wa.p,has_bias?ba.p:nullptr,layout_y?ys:ya.p,st,di,pad,pad,attr)!=dnnl_success)return false;
+        }
         auto query=[&](int arg){return dn::pd_query_md(pd.p,dnnl_query_exec_arg_md,arg);};
         auto ix=query(DNNL_ARG_SRC),iw=query(DNNL_ARG_WEIGHTS),iy=query(DNNL_ARG_DST);
         // Only exact descriptor equality permits aliasing. Missing optional

@@ -11,6 +11,8 @@ static void add_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, c
 
 static void add_cpu(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
                         const void* o) {
+    // 广播视图(如 Resize 线性分解的 6D 外积掩码)oneDNN binary 反而慢, 先走里程计快速路径
+    if (binary_broadcast_run(in, out, [](float a, float b) { return a + b; })) return;
     if (!onednn::binary(in, out, (int)dnnl_binary_add)) {
         add_ref(c, in, out, o);
     }
