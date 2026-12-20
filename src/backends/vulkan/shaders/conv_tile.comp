@@ -250,22 +250,25 @@ void main() {
     // 主循环按 DEPTH 步手写展开。进第 s 步时: 共享块 s&1 放着第 s 步, 寄存器组
     // r[(s+1)%DEPTH] 放着第 s+1 步, r[s%DEPTH] 已空; 于是本步
     //   累加 s → 把 r[(s+1)%DEPTH] 写入另一块 → 把第 s+DEPTH 步装进 r[s%DEPTH]。
+    // 块奇偶须用段内相对步序 (q-qLo)&1: 段起点 qLo=seg·cs 可为奇数, 绝对奇偶
+    // 会让段内首步读错共享块(split-K 上线时 yolo E2E 才暴露, ks=2 时 cs=cg/2
+    // 恒偶所以偶然正确)。
     for (int q = qLo; q < qHi; q += DEPTH) {
-        ZNN_STEP(q, q & 1, r1, q + DEPTH, r0)
+        ZNN_STEP(q, (q - qLo) & 1, r1, q + DEPTH, r0)
         if (DEPTH == 2) {
-            ZNN_STEP(q + 1, (q + 1) & 1, r0, q + DEPTH + 1, r1)
+            ZNN_STEP(q + 1, (q + 1 - qLo) & 1, r0, q + DEPTH + 1, r1)
         } else if (DEPTH == 4) {
-            ZNN_STEP(q + 1, (q + 1) & 1, r2, q + DEPTH + 1, r1)
-            ZNN_STEP(q + 2, (q + 2) & 1, r3, q + DEPTH + 2, r2)
-            ZNN_STEP(q + 3, (q + 3) & 1, r0, q + DEPTH + 3, r3)
+            ZNN_STEP(q + 1, (q + 1 - qLo) & 1, r2, q + DEPTH + 1, r1)
+            ZNN_STEP(q + 2, (q + 2 - qLo) & 1, r3, q + DEPTH + 2, r2)
+            ZNN_STEP(q + 3, (q + 3 - qLo) & 1, r0, q + DEPTH + 3, r3)
         } else {
-            ZNN_STEP(q + 1, (q + 1) & 1, r2, q + DEPTH + 1, r1)
-            ZNN_STEP(q + 2, (q + 2) & 1, r3, q + DEPTH + 2, r2)
-            ZNN_STEP(q + 3, (q + 3) & 1, r4, q + DEPTH + 3, r3)
-            ZNN_STEP(q + 4, (q + 4) & 1, r5, q + DEPTH + 4, r4)
-            ZNN_STEP(q + 5, (q + 5) & 1, r6, q + DEPTH + 5, r5)
-            ZNN_STEP(q + 6, (q + 6) & 1, r7, q + DEPTH + 6, r6)
-            ZNN_STEP(q + 7, (q + 7) & 1, r0, q + DEPTH + 7, r7)
+            ZNN_STEP(q + 1, (q + 1 - qLo) & 1, r2, q + DEPTH + 1, r1)
+            ZNN_STEP(q + 2, (q + 2 - qLo) & 1, r3, q + DEPTH + 2, r2)
+            ZNN_STEP(q + 3, (q + 3 - qLo) & 1, r4, q + DEPTH + 3, r3)
+            ZNN_STEP(q + 4, (q + 4 - qLo) & 1, r5, q + DEPTH + 4, r4)
+            ZNN_STEP(q + 5, (q + 5 - qLo) & 1, r6, q + DEPTH + 5, r5)
+            ZNN_STEP(q + 6, (q + 6 - qLo) & 1, r7, q + DEPTH + 6, r6)
+            ZNN_STEP(q + 7, (q + 7 - qLo) & 1, r0, q + DEPTH + 7, r7)
         }
     }
 
