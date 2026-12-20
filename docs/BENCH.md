@@ -1298,3 +1298,25 @@ VK 19.8→**10.3** / Metal 141→**98.7**; Metal stridedcopy 19.3→1.8ms, alloc
 **剩余分布**(折叠后): conv CPU 67% / CUDA 80% / VK 40% / Metal 67%; 次大头 =
 x4v3 的 PRelu 五节点降级链(CPU 55% / Metal 45% / VK 元素链显著, CUDA 仅 1ms) ——
 原生 prelu(通道斜率) 报价在案待批。
+
+## [P1] prelu 原生算子 + 第二轮收官(2026-12-21, ZInfer 8980c1f; ZMK b7c8ee2)
+
+**机制**(≈260 行): Activator::prelu(x, slope(C,)) —— leaky 的逐通道对称件。
+CPU=分通道段 Eigen+OMP(单线程曾被降级链的并行 elementwise 反超 535→696,
+并行阈值 >65536 后 427); CUDA 专核; VK OP16/Metal op16 复用二元广播图
+(slope 重排 (1,C,1,·) 作 B 缓冲)。prelu_bwd 走 unary_bwd FN10 通道(斜率第
+4/5 输入); dslope=relu/sub/mul/sum 组合。ztestkit 2041 绿(+12), Mac 1363 绿。
+
+**E2E(median)**: x4v3@256→1024² CPU 535→**427**(−20%) / CUDA 27→**21.9**(−19%)
+/ VK 18.5→**14.0**(−24%) / Metal 171→**108.5**(−36%), err 3.07e-3 不变。
+新分布: conv CPU 55% / prelu 21.6%(原链 55%)。
+
+**Metal 路由 A/B(新图)**: x4v3 default 108.5 即最优(mpsconv 106.9 平,
+graph0 306 差 2.8× —— graph 引擎是主力); NAFNet graph0 89.9 比默认 99.8
+**再 −10%**(LN 折叠后 dense 原生 layernorm 快于 MPSGraph) —— 按模型路由项
+记录在案, 未定死。
+
+**踩点**: (a) dslope 归约错维(sum(-1) 链把通道维收掉) → 叶子梯度 add 广播
+异常 → backward 中途抛出泄漏全局梯度状态 → 后续 432+ 用例连锁崩 —— 梯度
+规则写错会伪装成框架级故障; (b) Mac 高载时 ssh 轮询假挂(detached+log 轮询
+解), 计算本身正常。
