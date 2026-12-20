@@ -168,6 +168,20 @@ bool CpuLayout::propagate(const char* op,Span<const Tensor*> in,Tensor& y,const 
         }
         return true;
     }
+    if(!std::strcmp(op,"prelu") && in.size()==2) {
+        // NHWC 末维=通道, slope(C,) 按位置对齐 —— Eigen select 向量化免索引分支
+        const Tensor& s=*in[1];
+        if(s.numel()!=C || !s.is_contiguous())return false;
+        const float* xp=read(x);const float* sp=s.data<float>();float* yp=write(y);
+        Eigen::Map<const Eigen::ArrayXf> sv(sp, C);
+        #pragma omp parallel for if(N*C*S>4096)
+        for(int64_t i=0;i<N*S;++i) {
+            Eigen::Map<const Eigen::ArrayXf> src(xp+i*C,C);
+            Eigen::Map<Eigen::ArrayXf> dst(yp+i*C,C);
+            dst=(src>0.f).select(src,sv*src);
+        }
+        return true;
+    }
     if(!std::strcmp(op,"upsample2x")) {
         const float* xp=read(x);float* yp=write(y);const int64_t H=y.size(2),W=y.size(3);
         #pragma omp parallel for if(N*C*S>4096)
