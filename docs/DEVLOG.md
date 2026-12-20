@@ -1256,3 +1256,31 @@ Tier-0/1, 库零膨胀:
 评分 7/10: 交付完整(两模型四后端+两内核修复), 但两个 VK bug 都是 B1/历史
 债——"ztestkit 绿"不等于"E2E 数值对", 以后涉及内核行为的块必须补真实模型
 E2E 对拍再收工。
+
+## [42] 图像恢复双模型分环节归因 + [N1] LN 包裹折叠
+
+用户问"x4v3/NAFNet 各后端耗时分布在哪些环节、优化对应环节"。分环节口径:
+CPU=ZNN_PROFILE_FILE 每算子真值; CUDA/VK=同表(宿主提交口径, 含等待会虚高);
+Metal=ZNN_METAL_PROFILE 逐算子 GPU 上界(强制逐算子提交, 失真仅作归因);
+nsys 本轮沙箱未采到内核表(空 sqlite, 未深究)。
+
+**归因结论**: (a) CUDA 两模型 conv 80-92% 一家独大, 健康; (b) x4v3 的
+PRelu 五节点降级链 = CPU 55% / Metal 45% / VK 元素链显著; (c) NAFNet 的
+Transpose+LN+Transpose NHWC 包裹 = CPU 81%(材料化拷贝在派发器外, profile
+合计 143ms vs 墙钟 767ms 才暴露) / Metal stridedcopy 17%+91 万 allocs。
+
+**[N1] 实施**(ZMK 7c6b26a, ~60 行 0 新内核): 转换器识别固定形
+(1,2)+(2,3)→layernorm(-1)→(1,3)+(2,3) 合成原生 layernorm(dim=1)。
+NAFNet 四后端 −30~−75%(CPU 767→194 / VK 19.8→10.3 / CUDA 12.9→8.8 /
+Metal 141→98.7), 数值不变, smoke/x4v3 零回归。调试踩点: 折叠产物复用旧链尾
+名字时会被同名单删除把自己删掉(图断链) —— 旧链尾先改名再标死。
+
+**PRelu 原生算子报价(待批)**: leaky(标量斜率)的通道斜率对称件
+Activator::prelu(x, slope(C,)); znn.hpp+3 / prelu.cpp~55(CPU Eigen 循环+注册) /
+CUDA 专核~25 / VK OP16+binding~30 / Metal~20 / 图接线+转换映射~25 ≈ **160 行**;
+收益推算: x4v3 CPU 535→~280(−48%) / Metal 171→~115(−33%) / VK 元素链减
+~4ms; 覆盖所有 PReLU 模型族(Real-ESRGAN-v3 全系/RESTORER)。梯度语义
+(per-channel slope 的 bwd)需按接口评审定形, 故报价待批而非直接实施。
+
+评分 8/10: 归因-实施-回归一条龙干净; 扣分在 nsys 空手而归与折叠产物同名
+自删各花一轮。
