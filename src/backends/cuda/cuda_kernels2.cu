@@ -396,31 +396,32 @@ __global__ void conv2d_k(const float* x, const float* w, const float* b, float* 
 
 // ---- 3×3 密集卷积 implicit GEMM 寄存器块内核(VK conv_tile 的 CUDA 同构) ----
 // 免全局 im2col 物化(im2col 路径每层搬 151MB, 34 层 x4v3 ≈10GB, TF32/FP16
-// 均无收益 = 搬运墙铁证)。线程块 32×8(行 = warp), 工作组算 32 通道 × 128
-// 空间位置的输出块, 每线程持 4×4 寄存器累加块; K = 输入通道 × 9 抽头, 每步
-// 一个通道的 9 抽头经共享双缓冲喂寄存器, 4 组寄存器轮转预取。累加次序与
-// VK 同构(通道外层/抽头内层), 越界一律钳制下标 + 置零, 稳态循环无分支。
-// 尾部偏置+激活直接写出。步幅/填充任意, 膨胀恒 1, groups 恒 1(host 路由)。
-#define CT_TM 4
-#define CT_TN 4
+// 均无收益 = 搬运墙铁证)。线程块 32×8(行 = warp), 工作组算 (8·TM) 通道 ×
+// (32·TN) 空间位置的输出块, 每线程持 TM×TN 寄存器累加块; K = 输入通道 × 9
+// 抽头, 每步一个通道的 9 抽头经共享双缓冲喂寄存器, DEPTH 组寄存器轮转预取。
+// 累加次序与 VK 同构(通道外层/抽头内层), 越界一律钳制下标 + 置零, 稳态循环
+// 无分支。尾部偏置+激活直接写出。步幅/填充任意, 膨胀恒 1, groups 恒 1。
+// 分块按 VK 同款实测代价表选(换 GPU 量级后须重标; VK 端 SLOTS≤4 会用
+// DEPTH=8 的更深预取, 这里统一 4/2 两档 —— 小分块本就少在大赛形状胜出)。
 #define CT_TAPS 9
-#define CT_BM (8 * CT_TM)      // 32 通道
-#define CT_BN (32 * CT_TN)     // 128 空间位置
-#define CT_NAS 2               // (32*9+255)/256 每线程权重槽数
-#define CT_NSLOT 5             // (128*9+255)/256 每线程输入槽数
-#define CT_SLOTS (CT_NAS + CT_NSLOT)
-__global__ void __launch_bounds__(256, 4)
+template <int TM, int TN, int DEPTH>
+__global__ void __launch_bounds__(256)
 conv_tile3x3_k(const float* __restrict__ x, const float* __restrict__ wt,
                const float* __restrict__ bs, float* __restrict__ y,
                int n, int c, int h, int w, int o, int ho, int wo,
                int sh, int sw, int ph, int pw, int act, int has_bias) {
+    constexpr int CT_BM = 8 * TM;
+    constexpr int CT_BN = 32 * TN;
+    constexpr int CT_NAS = (CT_BM * CT_TAPS + 255) / 256;   // 每线程权重槽数
+    constexpr int CT_NSLOT = (CT_BN * CT_TAPS + 255) / 256; // 每线程输入槽数
+    constexpr int CT_SLOTS = CT_NAS + CT_NSLOT;
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int lr = threadIdx.y, lc = threadIdx.x;
     const int bn = blockIdx.z;
     const int oc0 = blockIdx.y * CT_BM, pos0 = blockIdx.x * CT_BN;
     const int spatial = ho * wo;
     const int pj = tid % CT_BN;                  // 本线程装载的块内位置
-    const int tr = tid / CT_BN, step = 2;        // 轮转到的抽头槽位(tr∈{0,1})
+    const int tr = tid / CT_BN, step = 256 / CT_BN;  // 轮转到的抽头槽位
     const bool pos_ok = pos0 + pj < spatial;
     int base_row = 0, base_col = 0;              // 输入窗口左上角(可为负)
     if (pos_ok) {
@@ -483,20 +484,41 @@ conv_tile3x3_k(const float* __restrict__ x, const float* __restrict__ wt,
             (&sBv[SB][min(tr + k * step, CT_TAPS)][pj >> 2].x)[pj & 3]         \
                 = RS[CT_NAS + k];                                              \
     }
-    // 累加第 Q 步: 每线程 4 通道 × 4 位置的外积, a/b 从共享块 vec4 读
+    // 累加第 Q 步: 每线程 TM 通道 × TN 位置的外积; a/b 支持 4 的倍数(vec4)
+    // 与非倍数(标量分量)两种取法 —— 与 VK 着色器同构
 #define ZNN_MAC(Q, CB)                                                         \
     {                                                                          \
         _Pragma("unroll")                                                      \
         for (int t = 0; t < CT_TAPS; ++t) {                                    \
-            float a[CT_TM], b[CT_TN];                                          \
-            const float4 va = sAv[CB][t][lr];                                  \
-            a[0] = va.x; a[1] = va.y; a[2] = va.z; a[3] = va.w;                \
-            const float4 vb = sBv[CB][t][lc];                                  \
-            b[0] = vb.x; b[1] = vb.y; b[2] = vb.z; b[3] = vb.w;                \
-            _Pragma("unroll")                                                  \
-            for (int u = 0; u < CT_TM; ++u)                                    \
+            float a[TM], b[TN];                                                \
+            if (TM % 4 == 0) {                                                 \
                 _Pragma("unroll")                                              \
-                for (int v = 0; v < CT_TN; ++v)                                \
+                for (int u = 0; u < TM / 4; ++u) {                             \
+                    const float4 v = sAv[CB][t][TM / 4 * lr + u];              \
+                    a[4 * u] = v.x; a[4 * u + 1] = v.y;                        \
+                    a[4 * u + 2] = v.z; a[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                _Pragma("unroll")                                              \
+                for (int u = 0; u < TM; ++u)                                   \
+                    a[u] = (&sAv[CB][t][(TM * lr + u) >> 2].x)[(TM * lr + u) & 3]; \
+            }                                                                  \
+            if (TN % 4 == 0) {                                                 \
+                _Pragma("unroll")                                              \
+                for (int u = 0; u < TN / 4; ++u) {                             \
+                    const float4 v = sBv[CB][t][TN / 4 * lc + u];              \
+                    b[4 * u] = v.x; b[4 * u + 1] = v.y;                        \
+                    b[4 * u + 2] = v.z; b[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                _Pragma("unroll")                                              \
+                for (int u = 0; u < TN; ++u)                                   \
+                    b[u] = (&sBv[CB][t][(TN * lc + u) >> 2].x)[(TN * lc + u) & 3]; \
+            }                                                                  \
+            _Pragma("unroll")                                                  \
+            for (int u = 0; u < TM; ++u)                                       \
+                _Pragma("unroll")                                              \
+                for (int v = 0; v < TN; ++v)                                   \
                     acc[u][v] += a[u] * b[v];                                  \
         }                                                                      \
     }
@@ -508,34 +530,42 @@ conv_tile3x3_k(const float* __restrict__ x, const float* __restrict__ wt,
         __syncthreads();                                                       \
     }
 
-    float acc[CT_TM][CT_TN];
+    float acc[TM][TN];
     #pragma unroll
-    for (int i = 0; i < CT_TM; ++i)
+    for (int i = 0; i < TM; ++i)
         #pragma unroll
-        for (int j = 0; j < CT_TN; ++j) acc[i][j] = 0.f;
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
 
-    // 序言: 前 4 步装进 4 组寄存器, 第 0 步写入共享块 0; DEPTH=4 手写展开
+    // 序言: 前 DEPTH 步装进 DEPTH 组寄存器, 第 0 步写入共享块 0; 主循环手写
+    // 展开(每组下标都是编译期常量), 进第 q 步时 r[(q+1)%DEPTH] 放着第 q+1 步
     float r0[CT_SLOTS], r1[CT_SLOTS], r2[CT_SLOTS], r3[CT_SLOTS];
     ZNN_LOAD(0, r0)
-    ZNN_LOAD(1, r1)
-    ZNN_LOAD(2, r2)
-    ZNN_LOAD(3, r3)
+    if (DEPTH > 1) ZNN_LOAD(1, r1)
+    if (DEPTH > 2) ZNN_LOAD(2, r2)
+    if (DEPTH > 3) ZNN_LOAD(3, r3)
     ZNN_STORE(r0, 0)
     __syncthreads();
-    for (int q = 0; q < c; q += 4) {
-        ZNN_STEP(q, q & 1, r1, q + 4, r0)
-        ZNN_STEP(q + 1, (q + 1) & 1, r2, q + 5, r1)
-        ZNN_STEP(q + 2, (q + 2) & 1, r3, q + 6, r2)
-        ZNN_STEP(q + 3, (q + 3) & 1, r0, q + 7, r3)
+    if (DEPTH == 2) {
+        for (int q = 0; q < c; q += 2) {
+            ZNN_STEP(q, q & 1, r1, q + 2, r0)
+            ZNN_STEP(q + 1, (q + 1) & 1, r0, q + 3, r1)
+        }
+    } else {
+        for (int q = 0; q < c; q += 4) {
+            ZNN_STEP(q, q & 1, r1, q + 4, r0)
+            ZNN_STEP(q + 1, (q + 1) & 1, r2, q + 5, r1)
+            ZNN_STEP(q + 2, (q + 2) & 1, r3, q + 6, r2)
+            ZNN_STEP(q + 3, (q + 3) & 1, r0, q + 7, r3)
+        }
     }
 
-    const int orow = oc0 + CT_TM * lr;         // 本线程首个输出通道
+    const int orow = oc0 + TM * lr;            // 本线程首个输出通道
     #pragma unroll
-    for (int i = 0; i < CT_TM; ++i) {
+    for (int i = 0; i < TM; ++i) {
         const int oc = orow + i;
         #pragma unroll
-        for (int j = 0; j < CT_TN; ++j) {
-            const int p = pos0 + CT_TN * lc + j;
+        for (int j = 0; j < TN; ++j) {
+            const int p = pos0 + TN * lc + j;
             if (oc < o && p < spatial) {
                 float v = acc[i][j];
                 if (has_bias) v += __ldg(bs + oc);
@@ -696,19 +726,51 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
             o->dilation[0], o->dilation[1], G, act);
         return;
     }
-    // 3×3 密集隐式 GEMM: 免 im2col 物化(ZNN_CUDA_CONV_TILE=0 回退对照)
-    static const bool tile_off = std::getenv("ZNN_CUDA_CONV_TILE") != nullptr
-        && std::string(std::getenv("ZNN_CUDA_CONV_TILE")) == "0";
+    // 3×3 密集隐式 GEMM: 免 im2col 物化(ZNN_CUDA_CONV_TILE=0 回退对照,
+    // "TMxTN" 固定分块复测)。分块按 VK conv_tile 同款实测代价表选:
+    // 总代价 = 波数 ceil(块数/64) × K × 单位代价(kConvTiles::cost)。
+    static const char* tile_env = std::getenv("ZNN_CUDA_CONV_TILE");
+    static const bool tile_off = tile_env && std::string(tile_env) == "0";
     if (!tile_off && KH == 3 && KW == 3
         && o->dilation[0] == 1 && o->dilation[1] == 1) {
-        const unsigned sp_blocks = static_cast<unsigned>((int64_t(HO) * WO + CT_BN - 1) / CT_BN);
-        dim3 grid(sp_blocks, static_cast<unsigned>((O + CT_BM - 1) / CT_BM),
-                  static_cast<unsigned>(N));
-        conv_tile3x3_k<<<grid, dim3(32, 8), 0, znn::cuda_backend::stream()>>>(
-            dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
-            N, C, H, W, O, HO, WO,
-            o->stride[0], o->stride[1], o->pad[0], o->pad[1],
-            act, bias ? 1 : 0);
+        constexpr int kWave = 64;
+        struct Tile { int tm, tn, cost; };
+        constexpr Tile tiles[] = {{1, 1, 100}, {1, 2, 140}, {2, 1, 134}, {2, 2, 190},
+                                  {2, 4, 177}, {4, 2, 175}, {4, 4, 226}, {4, 8, 513},
+                                  {8, 4, 333}, {8, 8, 932}};
+        int64_t best = -1;
+        int tm = 4, tn = 4;
+        for (const Tile& t : tiles) {
+            const int64_t blocks = ((O + 8 * t.tm - 1) / (8 * t.tm))
+                                 * (((int64_t)HO * WO + 32 * t.tn - 1) / (32 * t.tn)) * N;
+            const int64_t cost = ((blocks + kWave - 1) / kWave) * C * t.cost;
+            if (tile_env && std::strchr(tile_env, 'x')) {   // 固定分块复测
+                int ftm = 0, ftn = 0;
+                if (sscanf(tile_env, "%dx%d", &ftm, &ftn) != 2 || ftm != t.tm || ftn != t.tn)
+                    continue;
+            }
+            if (best < 0 || cost < best) { best = cost; tm = t.tm; tn = t.tn; }
+        }
+        const unsigned sb = static_cast<unsigned>(((int64_t)HO * WO + 32 * tn - 1) / (32 * tn));
+        const unsigned cb = static_cast<unsigned>((O + 8 * tm - 1) / (8 * tm));
+        dim3 grid(sb, cb, static_cast<unsigned>(N));
+        auto launch = [&](auto kern) {
+            kern<<<grid, dim3(32, 8), 0, znn::cuda_backend::stream()>>>(
+                dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
+                N, C, H, W, O, HO, WO,
+                o->stride[0], o->stride[1], o->pad[0], o->pad[1],
+                act, bias ? 1 : 0);
+        };
+        // DEPTH 随分块槽数: (NAS+NSLOT) ≤8 → 4 档, 否则 2 档(寄存器预算)
+        if (tm == 8 && tn == 4)       launch(conv_tile3x3_k<8, 4, 4>);
+        else if (tm == 4 && tn == 4)  launch(conv_tile3x3_k<4, 4, 4>);
+        else if (tm == 2 && tn == 4)  launch(conv_tile3x3_k<2, 4, 4>);
+        else if (tm == 4 && tn == 2)  launch(conv_tile3x3_k<4, 2, 4>);
+        else if (tm == 2 && tn == 2)  launch(conv_tile3x3_k<2, 2, 4>);
+        else if (tm == 1 && tn == 2)  launch(conv_tile3x3_k<1, 2, 4>);
+        else if (tm == 2 && tn == 1)  launch(conv_tile3x3_k<2, 1, 4>);
+        else if (tm == 4 && tn == 8)  launch(conv_tile3x3_k<4, 8, 2>);
+        else                          launch(conv_tile3x3_k<8, 8, 2>);
         return;
     }
 
