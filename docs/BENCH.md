@@ -1359,3 +1359,41 @@ sgemm 直通 —— dn::sgemm 单线程且慢于 conv JIT(0.88 vs 0.45ms/call �
 **剩余墙**: x4v3 CPU conv 207ms(73%, oneDNN f32 天花板)/CUDA 17.5 中
 conv~7ms+host 侧 ~10ms(事件表为异步提交侧不可分解, nsys 空表); resize
 13 节点链 CPU ~25ms —— resize_linear 原生算子报价(~400 行 4 后端)在案待批。
+
+## [P3] 基线普查修正轮: 机器底牌 + conv_tile3x3 分块调度(2026-12-21, ZInfer 0279e19)
+
+**用户纠偏**: 前两轮在"基线正常"的假设下优化; 本轮验证基线本身。结论:
+CUDA 输 VK 确系异常(已修), 但 CPU/Metal 的理想值受**机器物理底牌**约束。
+
+**机器底牌**(实测): i5-14600KF(6P+8E 混合, 20 线程, **无 AVX-512**)f32
+理论峰 ~1.5 TF/s(6P×32FLOP/cyc@5.3G + 8E); DNNL_VERBOSE 实证 brg_conv_fwd
+avx2 @0.73-0.82 TF/s(=机器峰 55-70%, 已近天花板); **oneDNN 3.13.4 CPU f32
+Winograd 已删除**(二进制只剩枚举名字符串), ZNN_CPU_CONV_ALGO=winograd 从未
+上过场(pd 创建失败被静默回退掩盖 —— 此前"Winograd 无收益"结论作废);
+KMP_HW_SUBSET=6P 纯卷链 −11%(39.6→35.2ms) 但 E2E 被窗口噪声淹没。
+
+**CUDA 分块调度**(0279e19): conv_tile3x3 模板化 TM×TN(9 分块实例)+
+VK 同款波数×K×单位代价表; 扫描 8x4 最优。33 层链 15.4→**10.0ms=15.9
+TF/s**(+53%), 超 VK conv_tile 同卡 ~14.5。**x4v3 CUDA E2E 17.5→
+11.4-12.2ms(min 9.5)**, 反超 VK 13.4。err 3.07e-3 不变; ztestkit 1978 持平。
+
+**负结果存档**: (a) cp.async 三级环(4B 粒度零填)实测 13.6 TF/s **劣于**
+寄存器中转 15.9 —— 4B 异步拷在 LSU 过碎, 16B 路被 pad±1 破坏全局对齐;
+(b) __launch_bounds__ 强制 3 块/SM → 13.5(spill 代价>occupancy);
+(c) 16×4 分块 → 9.3(寄存器压力)。(8,4)@DEPTH4 为该架构族局部最优,
+16 TF/s=37% 峰值 —— 共享带宽账: 0.5B/FLOP 恰打满 128B/cy/SM。
+
+**x4v3 物理账**: conv 159.4 GFLOP。CPU: 机器峰 ~1.5 TF/s → 稠密 f32 下限
+~107ms(100% 利用), 现距天花板尚有 1.4×(283ms, 含 76ms 非 conv);
+**≤25ms 需 6.4 TF/s = 机器峰 4.3×, 物理不可达**(自研 Winograd F(2,3)
+~300 行可到 ~190-210, FLOP×0.44)。CUDA: ≤10ms 需 conv ~20 TF/s+拷贝优化,
+现 15.9(缺 halo 窗寄存器复用 ~+20% 与 warp-mma 重造 ~+40-60%)。
+Metal: M4 f32 有效 ~1.5 TF/s → 当前 108.5ms 已是 VK 同效率(反推 4070TiS
+VK conv 利用率 36%); ≤20ms 需 ~8 TF/s f32 或 Winograd+近峰, 不现实。
+
+**输出拷贝**: 12.6MB D2H pageable ~1.0ms(13GB/s), pinned 可省 ~0.5ms。
+
+**报价在案**: halo 窗 b 复用(~40 行, 15.9→~19 TF/s); CUTLASS 级 warp-mma
+重造(~500 行, →22-26); TF32 mma(2-3×, 精度 10bit 尾数 —— **需用户定调**);
+自研 CPU Winograd(~300 行, 283→~200); resize_linear 原生(~400 行);
+pinned D2H(~30 行)。
