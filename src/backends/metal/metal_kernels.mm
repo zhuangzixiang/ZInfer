@@ -2024,13 +2024,14 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     // Depthwise/small groups retain direct convolution: channel tiling wastes lanes there.
     if(w.size(0)/o->groups>=8 && !std::getenv("ZNN_METAL_DIRECT_CONV")) {
         const int32_t prec = int32_t(precision_code(ctx.precision));
-        // 3×3 dil1: conv_tile2(VK/CUDA conv_tile 同构寄存器块内核, 变体按
-        // 波数×K×单位代价表选 —— 表为 4070TiS 标定, M4 相对排序近似可用,
-        // Mac 重标后可调; ZNN_METAL_TILE2=0 退回 convtile 对照)
-        if (w.size(2) == 3 && w.size(3) == 3
-            && o->dilation[0] == 1 && o->dilation[1] == 1
-            && !(std::getenv("ZNN_METAL_TILE2")
-                 && std::strcmp(std::getenv("ZNN_METAL_TILE2"), "0") == 0)) {
+        // conv_tile2(寄存器块内核, 正确性已修: 共享分量标量写+权重组偏移):
+        // M4 实测被每通道一 barrier 的节奏支配(1x1 最小占用仍 4× 慢于 convtile,
+        // CUDA 同构 17.6TF/s 靠近零 barrier+深占用), 且其生态位(F32 大空间)已由
+        // MPSGraph 以 2.8× 优势占据 —— 默认关, ZNN_METAL_TILE2=1/TMxTN 显式开启
+        const char* t2env = std::getenv("ZNN_METAL_TILE2");
+        const bool t2on = t2env && *t2env && std::strcmp(t2env, "0") != 0;
+        if (t2on && w.size(2) == 3 && w.size(3) == 3
+            && o->dilation[0] == 1 && o->dilation[1] == 1) {
             struct T2 { int tm, tn, depth, cost; };
             static const T2 t2[] = {{1, 1, 4, 100}, {1, 2, 4, 140}, {2, 1, 4, 134},
                                     {2, 2, 4, 190}, {2, 4, 4, 177}, {4, 2, 4, 175},
