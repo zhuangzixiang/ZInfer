@@ -1341,3 +1341,23 @@ LSU 上比寄存器中转更贵, 而 conv 的 pad 偏移恰好毁掉 16B 对齐�
 
 评分 8/10: CUDA 主诉一次修复(−48% 累计), 机器底牌/Winograd 真相/输出拷贝
 全部查实; 扣分在 cp.async 一轮负结果(对齐账该先算)。
+
+## [46] 2026-12-21 Metal conv_tile2: 前提证伪与双 bug 实证修复
+
+(1) 开工前没有验证"convtile 是主瓶颈"这个前提 —— [M1] 路由早已把 F32
+大空间卷积送 MPSGraph, tile2 服务的生态位在 Metal 上根本不存在。
+CUDA 上 tile 系内核是主诉(27→10.5ms), 由此类推 Metal 是惯性, 不是证据。
+
+(2) Mac 验证链存在第二份 znn(znn-build/libznn.dylib, libZModelKit 的
+@rpath 依赖): 静态链新库的 runner + 动态链旧库的 ZModelKit = 假持平,
+ wasted 了一个多小时的 A/B。二进制级自证(strings/env 名)应先于性能解读。
+
+(3) 双 bug 都不是靠读代码读出来的, 是三方对拍(ct2sim: CPU 精确模拟同分解
+vs Metal vs ref)把"算法错"与"MSL 语义错"劈开后现形。RMW 竞态的教训:
+**分支写 float4 分量 ≠ 指针标量写**, 跨 GPU API 移植时这是隐性语义坑。
+
+(4) 性能负结果照样走完判决流程(unroll 补齐/最小寄存器变体/变体矩阵)再
+停放, 默认关+env 复测通道保留 —— 与 cp.async/P5 同一纪律。
+
+评分 7/10: 双 bug 修复方法学干净(模拟对拍定位到 lane 级), 五模型终表
+到手, MPSGraph 归属判决明确; 扣分在前提未验先动工 + Mac 双链浪费。

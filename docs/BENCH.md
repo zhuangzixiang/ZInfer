@@ -1445,3 +1445,35 @@ gg: u=[g0, (g0+g1+g2)/2, (g0-g1+g2)/2, g2]; out2: y=[m0+m1+m2, m1-m2-m3]
 **报价维持**: CUDA halo 窗 b 复用(~40 行, 15.9→~19 TF/s, E2E →~10.5)
 > pinned D2H(~30 行, cudaMemcpyAsync 页锁定池, −0.5ms) > Winograd(500 行)
 > Metal convtile 重造(Mac 验证环)。
+
+## [P6] Metal conv_tile2 判决: 前提证伪 + 双 bug 修复 + 性能停放(2026-12-21, ZInfer 321c8d7..f?)
+
+**前提证伪**: "convtile 2×2 块是 x4v3 Metal 108.5ms 主瓶颈"不成立 —— [M1]
+默认路由把 F32 大空间卷积(area>128²)全送 **MPSGraph**(Apple 自家 Winograd/
+implicit-GEMM), convtile/tile2 只服务非-FP32 档与 graph 关闭时的 fallback。
+x4v3 Metal E2E = 110ms 全程 MPSGraph 路径。**MPSGraph 111ms vs 我们最快内核
+310ms(convtile) = 2.8×**: M4 上 F32 密集卷积生态位归属 Apple, 自研无胜算。
+
+**双 bug 修复**(均实证后修, 非猜测):
+1. 共享块分量写: `threadgroup float4&` + if/else 分支写分量被编译为整向量
+   读改写 → 四线程并发 RMW 同一 float4 丢更新(误差指纹 p%4==2 即 lane2)。
+   CUDA 原版本就是指针标量写。证据: CPU 精确模拟同分解 err 1.9e-6 vs Metal
+   26.84(ct2sim.cpp 三方对拍); 修复后 ztestkit 强制 tile2 28 失败→4。
+2. 权重装载缺组偏移: arow 是组内 oc 却未加 grp·og·(cg·9), g>1 且 og≥8 时
+   读组 0 权重(x/输出侧都带 grp 唯权重漏); CUDA 孪生无此问题(G>1 在 tile
+   分支前已送朴素核)。修复后 1363 ALL GREEN(默认+强制两模式)。
+
+**性能停放**: 补齐移植丢失的 _Pragma(unroll) 无效果(默认分块 3990ms);
+1×1 最小寄存器占用仍 1212ms vs convtile 310ms → 非寄存器泄漏, 是**每通道一
+barrier 的节奏在 M4 被 barrier 延迟支配**(CUDA 同构 17.6TF/s 靠近零 barrier
++深占用掩盖)。翻盘需"每 barrier 攒多通道"轮转再设计, 但生态位已被 MPSGraph
+占据, ROI 为负 → **默认关, ZNN_METAL_TILE2=1/TMxTN 显式开启**(复测通道保留)。
+
+**Mac 链陷阱(本次最大时间黑洞)**: zmk-build/libZModelKit.dylib 依赖
+@rpath/libznn.dylib → znn-build/(12-20 陈旧平行链), 与 build-metal/libznn.a
+静态链并存 —— smoke_convert_run 静态链新库但 ZModelKit dylib 内部调用解析
+到旧 dylib, A/B 完全假持平(strings 查 ZNN_METAL_TILE2 0 命中揭穿)。
+**Mac 跑 E2E 前必须同 ninja znn-build**(或 otool -L 验证依赖链)。
+
+**五模型 Metal 终表(新鲜引擎, 默认配置, M4)**: yolo 3.34 / unet 5.45 /
+unifp 39.9 / x4v3 110.2 / NAFNet 107.0 ms(err 全部 1e-5~3e-3 正常档)。
