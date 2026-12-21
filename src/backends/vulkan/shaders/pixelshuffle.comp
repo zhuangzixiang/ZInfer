@@ -1,0 +1,43 @@
+#version 450
+// pixel_shuffle: 子像素重排(NCHW) 单遍直写, 免 reshape+3×transpose 材料化。
+// inv=0: y[N,C,H·r,W·r] ← x[N,C·r²,H,W]; inv=1: 逆映射(反传伴随)。
+// 相邻线程 → 相邻输出元素 = 合并写; 读侧 r 路交错流。
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer Xbuf { float x[]; };
+layout(binding = 1) buffer Ybuf { float y[]; };
+
+layout(push_constant) uniform Pc {
+    int total;          // 输出元素数
+    int c;              // 输出通道数(inv=1 时 = dx 通道)
+    int h;              // 输入 H(inv=1 时 = dx H, 即缩小侧)
+    int w;              // 输入 W(同上)
+    int r;              // 子像素因子
+    int inv;
+} pc;
+
+void main() {
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.total) return;
+    if (pc.inv == 0) {
+        const int wr = pc.w * pc.r, hr = pc.h * pc.r;
+        const int ow = i % wr;
+        const int t0 = i / wr;
+        const int oh = t0 % hr;
+        const int t1 = t0 / hr;
+        const int c = t1 % pc.c, n = t1 / pc.c;
+        y[i] = x[((n * pc.c + c) * pc.r * pc.r + (oh % pc.r) * pc.r + ow % pc.r)
+                     * pc.h * pc.w
+                 + (oh / pc.r) * pc.w + ow / pc.r];
+    } else {
+        const int w = i % pc.w;
+        const int t0 = i / pc.w;
+        const int h = t0 % pc.h;
+        const int t1 = t0 / pc.h;
+        const int cr2 = pc.c * pc.r * pc.r;
+        const int k = t1 % cr2, n = t1 / cr2;
+        const int c = k / (pc.r * pc.r), ki = (k / pc.r) % pc.r, kj = k % pc.r;
+        const int wr = pc.w * pc.r, hr = pc.h * pc.r;
+        y[i] = x[((n * pc.c + c) * hr + h * pc.r + ki) * wr + w * pc.r + kj];
+    }
+}

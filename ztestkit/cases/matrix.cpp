@@ -997,6 +997,39 @@ ZTK_CASE(prelu, true) {
     cmp("prelu fwd cpu-vs-dev", y, back(yd), 1e-5f);
 }
 
+ZTK_CASE(pixel_shuffle, true) {
+    // 前向 oracle: 对照 reshape+permute 组合(即被替换的降级链本身);
+    // 梯度 = 纯置换的伴随逆映射, 逐元素手工对拍
+    const int64_t r = 3, C = 5, N = 2, H = 6, W = 7;
+    Tensor x = Tensor::randn({N, C * r * r, H, W}, 95);
+    Tensor y = Tensor::pixel_shuffle(x, r);
+    Tensor ref = x.reshape({N, C, r, r, H, W})
+                     .permute({0, 1, 4, 2, 5, 3})
+                     .reshape({N, C, H * r, W * r});
+    check(max_diff(y, ref) < 1e-6f, "pixel_shuffle forward vs composed reference");
+    Tensor g = Tensor::randn({N, C, H * r, W * r}, 96);
+    Tensor xg = Tensor::randn({N, C * r * r, H, W}, 95);
+    xg.requires_grad(true);
+    Tensor loss = Tensor::sum(Tensor::sum(Tensor::sum(Tensor::sum(
+        Tensor::mul(Tensor::pixel_shuffle(xg, r), g), 3), 2), 1), 0);
+    loss.backward();
+    bool ok = true;
+    const float* gp = g.data<float>();
+    const float* dp = xg.grad().data<float>();
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t k = 0; k < C * r * r; ++k)
+            for (int64_t h = 0; h < H; ++h)
+                for (int64_t w = 0; w < W; ++w) {
+                    const int64_t c = k / (r * r), ki = (k / r) % r, kj = k % r;
+                    const double want =
+                        gp[((n * C + c) * H * r + h * r + ki) * W * r + w * r + kj];
+                    ok = ok && std::abs(dp[((n * C * r * r + k) * H + h) * W + w] - want) < 1e-5;
+                }
+    check(ok, "pixel_shuffle grad = inverse permutation");
+    Tensor yd = Tensor::pixel_shuffle(x.to_device(ztk_dev), r);
+    cmp("pixel_shuffle fwd cpu-vs-dev", y, back(yd), 1e-5f);
+}
+
 // 二元+广播链: mul 广播反传(grad_bcast 路径)
 ZTK_CASE(grad_broadcast, true) {
     auto run = [](Device d) {

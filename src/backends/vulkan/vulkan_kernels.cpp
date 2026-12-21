@@ -23,6 +23,7 @@
 #include "backends/vulkan/gen/softmax.h"
 #include "backends/vulkan/gen/softmaxdim.h"
 #include "backends/vulkan/gen/upsample.h"
+#include "backends/vulkan/gen/pixelshuffle.h"
 #include "backends/vulkan/gen/unarybwd.h"
 #include "backends/vulkan/gen/copy.h"
 #include "backends/vulkan/gen/bcastgrad.h"
@@ -374,6 +375,27 @@ void upsample2x_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out
     require(p, "upsample pipeline");
     struct Pc { int32_t total, w_in, w_out; } pc{
         (int32_t)x.numel(), (int32_t)x.size(3), (int32_t)(x.size(3) * 2)};
+    const VBuf bufs[2] = {vhandle(x), vhandle(*out[0])};
+    bridge::dispatch_bufs(p, bufs, 2, &pc, sizeof(pc),
+                          (unsigned)((pc.total + 255) / 256), 1, 1);
+}
+
+// pixel_shuffle: 子像素重排(shaders/pixelshuffle.comp, 单遍免 transpose 材料化)
+void pixel_shuffle_vulkan(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                          const void* options) {
+    struct PS { int64_t r; int32_t inverse; };   // operators/pixel_shuffle.cpp 选项镜像
+    const auto* ps = static_cast<const PS*>(options);
+    Tensor xm = in[0]->is_contiguous() ? *in[0] : in[0]->clone();
+    const Tensor& x = xm;
+    const int64_t r = ps->r;
+    const int64_t c = ps->inverse ? x.size(1) : x.size(1) / (r * r);
+    const int64_t h = ps->inverse ? x.size(2) / r : x.size(2);
+    const int64_t w = ps->inverse ? x.size(3) / r : x.size(3);
+    void* p = bridge::get_pipeline(spirv::pixelshuffle, spirv::pixelshuffle_bytes, 0, 0, 2);
+    require(p, "pixel_shuffle pipeline");
+    struct Pc { int32_t total, c, h, w, r, inv; } pc{
+        (int32_t)out[0]->numel(), (int32_t)c, (int32_t)h, (int32_t)w,
+        (int32_t)r, ps->inverse};
     const VBuf bufs[2] = {vhandle(x), vhandle(*out[0])};
     bridge::dispatch_bufs(p, bufs, 2, &pc, sizeof(pc),
                           (unsigned)((pc.total + 255) / 256), 1, 1);

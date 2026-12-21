@@ -60,6 +60,7 @@ set(ZNN_OPERATORS
     src/operators/max_pool2d.cpp
     src/operators/avg_pool2d.cpp
     src/operators/upsample2x.cpp
+    src/operators/pixel_shuffle.cpp
     src/operators/layer_norm.cpp
     src/cpu_memory.cpp
     src/cpu_layout.cpp

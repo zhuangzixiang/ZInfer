@@ -164,6 +164,51 @@ void upsample2x_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
         dptr(xc), dptr(*out[0]), total, w_in, w_in * 2);
 }
 
+// pixel_shuffle: 子像素重排(NCHW)。inv=0: y[N,C,H·r,W·r] ← x[N,C·r²,H·W];
+// inv=1: 逆映射(反传伴随, 纯置换无归约)。相邻线程 → 相邻输出元素 = 合并写。
+__global__ void pixel_shuffle_k(const float* x, float* y, long long total,
+                                long long c, long long h, long long w,
+                                long long r, int inv) {
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    if (!inv) {
+        const long long wr = w * r, hr = h * r;
+        const long long ow = i % wr;
+        const long long t0 = i / wr;
+        const long long oh = t0 % hr;
+        const long long t1 = t0 / hr;
+        const long long cc = t1 % c, n = t1 / c;
+        y[i] = x[((n * c + cc) * r * r + (oh % r) * r + ow % r) * h * w
+                 + (oh / r) * w + ow / r];
+    } else {
+        const long long wv = i % w;
+        const long long t0 = i / w;
+        const long long hv = t0 % h;
+        const long long t1 = t0 / h;
+        const long long cr2 = c * r * r;
+        const long long k = t1 % cr2, n = t1 / cr2;
+        const long long cc = k / (r * r), ki = (k / r) % r, kj = k % r;
+        const long long wr = w * r, hr = h * r;
+        y[i] = x[((n * c + cc) * hr + hv * r + ki) * wr + wv * r + kj];
+    }
+}
+void pixel_shuffle_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                        const void* options) {
+    struct PS { int64_t r; int32_t inverse; };   // operators/pixel_shuffle.cpp 选项镜像
+    const auto* ps = static_cast<const PS*>(options);
+    Tensor xc = in[0]->is_contiguous() ? *in[0] : in[0]->clone();
+    const Tensor& x = xc;
+    const long long r = ps->r;
+    // c/h/w 统一取"小边"语义: inv=0 时来自输入, inv=1 时来自输入(=dx 形状的缩小侧)
+    const long long c = ps->inverse ? x.size(1) : x.size(1) / (r * r);
+    const long long h = ps->inverse ? x.size(2) / r : x.size(2);
+    const long long w = ps->inverse ? x.size(3) / r : x.size(3);
+    const long long total = out[0]->numel();
+    pixel_shuffle_k<<<(unsigned)((total + kBlock - 1) / kBlock), kBlock, 0,
+                      znn::cuda_backend::stream()>>>(
+        dptr(xc), dptr(*out[0]), total, c, h, w, r, ps->inverse);
+}
+
 void softmax_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                   const void* options) {
     Tensor xc = in[0]->is_contiguous() ? *in[0] : in[0]->clone();

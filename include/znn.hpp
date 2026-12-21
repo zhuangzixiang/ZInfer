@@ -151,6 +151,9 @@ public:
     static Tensor max_pool2d(const Tensor& x, Shape k, const Pool2dOptions& o = {});
     static Tensor avg_pool2d(const Tensor& x, Shape k, const Pool2dOptions& o = {});
     static Tensor upsample2x_nearest(const Tensor& x);   // 最近邻 2×(NCHW)
+    // 子像素重排(PixelShuffle, NCHW): (N,C·r²,H,W) → (N,C,H·r,W·r) 单遍直写,
+    // 免 reshape+3×transpose 组合的三次全量空间材料化(SR 网络尾部热点)
+    static Tensor pixel_shuffle(const Tensor& x, int64_t upscale);
 
     // ---- 检索 ----
     static Tensor embedding(const Tensor& weight, const Tensor& indices);   // indices: I64

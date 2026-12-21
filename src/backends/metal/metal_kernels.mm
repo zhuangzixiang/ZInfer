@@ -562,6 +562,36 @@ kernel void upsample2x(device const float* x [[buffer(0)]],
     y[base + pc[2]] = v;
     y[base + pc[2] + 1] = v;
 }
+
+// pixel_shuffle: 子像素重排(NCHW) 单遍直写。pc: total/c/h/w/r/inv —— c/h/w 取
+// 缩小侧语义(与 CUDA/VK 同式); inv=1 为逆映射(反传伴随)。
+kernel void pixel_shuffle(device const float* x [[buffer(0)]],
+                          device float* y [[buffer(1)]],
+                          constant const int* pc [[buffer(8)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= uint(pc[0])) return;
+    if (pc[5] == 0) {
+        const int wr = pc[3] * pc[4], hr = pc[2] * pc[4];
+        const int ow = i % wr;
+        const int t0 = i / wr;
+        const int oh = t0 % hr;
+        const int t1 = t0 / hr;
+        const int c = t1 % pc[1], n = t1 / pc[1];
+        y[i] = x[((n * pc[1] + c) * pc[4] * pc[4]
+                  + (oh % pc[4]) * pc[4] + ow % pc[4]) * pc[2] * pc[3]
+                 + (oh / pc[4]) * pc[3] + ow / pc[4]];
+    } else {
+        const int w = i % pc[3];
+        const int t0 = i / pc[3];
+        const int h = t0 % pc[2];
+        const int t1 = t0 / pc[2];
+        const int cr2 = pc[1] * pc[4] * pc[4];
+        const int k = t1 % cr2, n = t1 / cr2;
+        const int c = k / (pc[4] * pc[4]), ki = (k / pc[4]) % pc[4], kj = k % pc[4];
+        const int wr = pc[3] * pc[4], hr = pc[2] * pc[4];
+        y[i] = x[((n * pc[1] + c) * hr + h * pc[4] + ki) * wr + w * pc[4] + kj];
+    }
+}
 )MSL";
 
 void upsample2x_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
@@ -575,6 +605,26 @@ void upsample2x_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
     device::dispatch(p, mbuf(x), mbuf(x), mbuf(*out[0]), pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)pc[0], 256), 1, 1),
                           MTLSizeMake(256, 1, 1), nil);
+}
+
+void pixel_shuffle_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
+                         const void* options) {
+    struct PS { int64_t r; int32_t inverse; };   // operators/pixel_shuffle.cpp 选项镜像
+    const auto* ps = static_cast<const PS*>(options);
+    Tensor xm = in[0]->is_contiguous() ? *in[0] : in[0]->clone();
+    const Tensor& x = xm;
+    const int64_t r = ps->r;
+    const int64_t c = ps->inverse ? x.size(1) : x.size(1) / (r * r);
+    const int64_t h = ps->inverse ? x.size(2) / r : x.size(2);
+    const int64_t w = ps->inverse ? x.size(3) / r : x.size(3);
+    static id<MTLComputePipelineState> p = nil;
+    if (!p) p = device::pipeline(kMslUpsample, "pixel_shuffle");
+    const int pc[6] = {(int)out[0]->numel(), (int)c, (int)h, (int)w,
+                       (int)r, ps->inverse};
+    const device::MBuf bufs[2] = {mbuf(x), mbuf(*out[0])};
+    device::dispatch_bufs(p, bufs, 2, pc, sizeof(pc),
+                          MTLSizeMake(rup((uint32_t)pc[0], 256), 1, 1),
+                          MTLSizeMake(256, 1, 1));
 }
 
 void softmax_metal(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
