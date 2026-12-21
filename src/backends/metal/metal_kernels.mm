@@ -1365,7 +1365,7 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
    const int e = tid + k * 256;
    int row = oc0 + e % CT_BM;
    row = row < og ? row : og - 1;
-   arow[k] = e < CT_BM * CT_TAPS ? row * (cg * CT_TAPS) + e / CT_BM : 0;
+   arow[k] = e < CT_BM * CT_TAPS ? (grp * og + row) * (cg * CT_TAPS) + e / CT_BM : 0;
  }
  int xoff[CT_NSLOT];
  bool xval[CT_NSLOT];
