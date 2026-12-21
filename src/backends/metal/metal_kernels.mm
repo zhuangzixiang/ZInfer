@@ -1293,19 +1293,13 @@ float tile2_ep(float v,constant const ConvPc& pc,device const float* bs,int oc) 
     {                                                                          \
         for (int k = 0; k < CT_NAS; ++k) {                                     \
             const int e = min(tid + k * 256, CT_BM * CT_TAPS), oc = e % CT_BM; \
-            threadgroup float4& d4 = sAv[SB][e / CT_BM][oc >> 2];              \
-            if ((oc & 3) == 0) d4.x = RS[k];                                   \
-            else if ((oc & 3) == 1) d4.y = RS[k];                              \
-            else if ((oc & 3) == 2) d4.z = RS[k];                              \
-            else d4.w = RS[k];                                                 \
+            threadgroup float* d = (threadgroup float*)&sAv[SB][e / CT_BM][oc >> 2] + (oc & 3); \
+            *d = RS[k];                                                        \
         }                                                                      \
         for (int k = 0; k < CT_NSLOT; ++k) {                                   \
-            const int e = min(tr + k * step, CT_TAPS), g4 = pj >> 2;           \
-            threadgroup float4& d4 = sBv[SB][e][g4];                           \
-            if ((pj & 3) == 0) d4.x = RS[CT_NAS + k];                          \
-            else if ((pj & 3) == 1) d4.y = RS[CT_NAS + k];                     \
-            else if ((pj & 3) == 2) d4.z = RS[CT_NAS + k];                     \
-            else d4.w = RS[CT_NAS + k];                                        \
+            const int e = min(tr + k * step, CT_TAPS);                         \
+            threadgroup float* d = (threadgroup float*)&sBv[SB][e][pj >> 2] + (pj & 3); \
+            *d = RS[CT_NAS + k];                                               \
         }                                                                      \
     }
 #define Z2_MAC(Q, CB)                                                          \
