@@ -1477,3 +1477,28 @@ barrier 的节奏在 M4 被 barrier 延迟支配**(CUDA 同构 17.6TF/s 靠近�
 
 **五模型 Metal 终表(新鲜引擎, 默认配置, M4)**: yolo 3.34 / unet 5.45 /
 unifp 39.9 / x4v3 110.2 / NAFNet 107.0 ms(err 全部 1e-5~3e-3 正常档)。
+
+## [P7] pixel_shuffle 原生算子(ZInfer dc626ab + ZMK 818e38a, 2026-12-22)
+
+**动机**(vggSR M0 追查): vggSR-snb CPU 70ms 中 conv 本体仅 ~17ms, ~48ms 在
+PixelShuffle 的转换降级链(reshape+3×transpose+reshape = 3 次 12.6MB 空间
+材料化, 0.25GB/s 不可向量化散射); CUDA/VK 是 GPU 内核无感, CPU 独吞。
+x4v3(283ms)同病。判别链: 逐算子 profile 无此行(reshape/transpose 不入表)
+→ VirtualAlloc churn 假说否决(2.3ms) → dump_graph 实锤五节点链。
+
+**实现**: Tensor::pixel_shuffle(x, r), (N,C·r²,H,W)→(N,C,H·r,W·r) 单遍直写;
+CPU 行主序聚合 r 平面(r=4 内层 16B 连续写, OMP); CUDA/VK/Metal 同式元素映射
+(相邻线程=相邻输出=合并写); 梯度=纯置换伴随逆映射(inverse=1 复用同核)。
+~230 行含测试。ZMK 转换器 DepthToSpace 改发单节点 + 执行器/白名单接线。
+
+**实测**: 单算子(3·16×256²→1024²) **native 0.25ms vs 降级 9.6-15.5ms
+(38-60×)**, err=0; ztestkit 1987 checks(3 个 optimizer_resume=C:%TEMP%
+EACCES 环境预存), pixel_shuffle 三设备全绿(前向对照降级链组合+梯度 oracle)。
+E2E(median): **vggSR-snb CPU 70→23.6(min 17.3, 目标≤20 基本达成) /
+CUDA 1.03 / VK 1.59; x4v3 CPU 283→237(−46ms 与预算吻合), CUDA 11.1 /
+VK 10.7(min)**。f32 存储重转后 err 收紧至 5.6e-6(vs torch, 原链 F16 权重 3e-3)。
+
+**教训**: (a) 逐算子 profile 只覆盖计算算子, reshape/transpose 类材料化是
+盲区 —— E2E 与算子和的差值要追问; (b) znntest 工作目录陈旧 znn.lib 再咬
+(裸 znn.lib 链接器先搜当前目录, 陷阱#1 三犯); (c) znntest 陈旧 ZModelKit.dll
+遮蔽新库(与 Mac 双 znn 链同类, 部署单源铁律)。
