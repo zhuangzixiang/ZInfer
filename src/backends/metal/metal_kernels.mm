@@ -1418,7 +1418,8 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
 }
 )MSL";
 
-const char* kMslConvTail = R"MSL(
+// ---- conv 反传内核(权值梯度 convdw / 输入梯度 convdx): 与前向分库编译 ----
+const char* kMslConvGrad = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; int bias,act; };
@@ -2125,13 +2126,13 @@ void conv2d_grad_metal(const Tensor& x, const Tensor& w, const Tensor& g,
     const Conv2dOptions* o = static_cast<const Conv2dOptions*>(options);
     ConvPcM pc = conv_pcm(x, w, g, *o);
     static id<MTLComputePipelineState> pdw = nil;
-    if (!pdw) pdw = device::pipeline(kMslConv, "convdw");
+    if (!pdw) pdw = device::pipeline(kMslConvGrad, "convdw");
     const device::MBuf bufs_dw[4] = {mbuf(x), mbuf(w), mbuf(g), mbuf(dw)};
     device::dispatch_bufs(pdw, bufs_dw, 4, &pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)dw.numel(), 256), 1, 1),
                           MTLSizeMake(256, 1, 1));
     static id<MTLComputePipelineState> pdx = nil;
-    if (!pdx) pdx = device::pipeline(kMslConv, "convdx");
+    if (!pdx) pdx = device::pipeline(kMslConvGrad, "convdx");
     const device::MBuf bufs_dx[4] = {mbuf(x), mbuf(w), mbuf(g), mbuf(dx)};
     device::dispatch_bufs(pdx, bufs_dx, 4, &pc, sizeof(pc),
                           MTLSizeMake(rup((uint32_t)dx.numel(), 256), 1, 1),
