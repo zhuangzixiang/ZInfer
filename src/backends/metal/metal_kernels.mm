@@ -2026,7 +2026,7 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
                                     {8, 8, 2, 932}};
             const int64_t og = w.size(0) / o->groups;
             const int64_t k_len = (x.size(1) / o->groups) * 9;
-            const int64_t spatial = int64_t(y.size(2)) * y.size(3);
+            const int64_t spatial = int64_t(out[0]->size(2)) * out[0]->size(3);
             int64_t best = -1;
             int pick = 8;
             for (int i = 0; i < 10; ++i) {
