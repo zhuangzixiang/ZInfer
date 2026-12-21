@@ -1397,3 +1397,27 @@ VK conv 利用率 36%); ≤20ms 需 ~8 TF/s f32 或 Winograd+近峰, 不现实�
 重造(~500 行, →22-26); TF32 mma(2-3×, 精度 10bit 尾数 —— **需用户定调**);
 自研 CPU Winograd(~300 行, 283→~200); resize_linear 原生(~400 行);
 pinned D2H(~30 行)。
+
+## [P4] 混合架构线程分化发现 + 交叉效率表(2026-12-21, 无代码改动)
+
+**发现**: 同机同窗口交错复验 —— **x4v3 要 20 线程(332 vs env6 360-421ms),
+NAFNet 要 6 线程(158-176 vs 220-236ms)**。根因: i5-14600KF 混合架构(6P+8E)
+上 E 核慢 2-4×, 并行区收尾等最慢线程; 开销型模型(NAFNet ~220 个小算子)每
+区都付 straggler 税(隔离探针 mean 0.012ms vs 图内 0.64ms = 50×), 吞吐型
+(x4v3 大 conv 区)并行收益>税。oneDNN 与 znn 共用 vcomp140(单池, dumpbin
+-dependents 实证)。
+
+**落地方式 = 配置而非代码**: `InferSessionConfig.cpu_threads`(已有管道 →
+Runtime::set_cpu_threads 会话期一次性设定) —— 开销型模型部署时设 P 核数。
+NAFNet 220→~160ms(−27%), unifp 101→84, yolo 2.8→1.9(同机制 env 实测)。
+
+**负结果存档(两次试错)**: (a) 全局加载期默认缩 P 核 —— x4v3 283→428 反噬
+(已回退); (b) cpu_workers 按区封顶 —— vcomp 每区改队规模 = 队形抖动风暴,
+比恒 20 更糟(NAFNet 294, 已回退)。**vcomp 只支持进程期单一队形**, 按区
+自适应需 per-thread 池(不值得)。
+
+**五模型 FLOP 效率表(每次运行, CPU)**: yolo 0.25GF/2.8ms=0.09 · unet
+3.6GF/6.6=0.55 · unifp 14.6GF+attn/101=0.15 · NAFNet ~35GF/192=0.18 ·
+x4v3 160GF/283=**0.57 TF/s(最高)** —— x4v3 计算受限近 dnnl 速率; NAFNet/
+unifp/yolo 开销受限。机器 f32 峰 = 6P×32FLOP/cyc×5.3G + 8E×16×4.0G ≈
+1.53 TF/s(交叉验证: i9-14900K 同法 2.6 ✓); dnnl 0.78 = 52% 属库常态。
