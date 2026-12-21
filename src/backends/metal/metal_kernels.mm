@@ -1282,8 +1282,10 @@ float tile2_ep(float v,constant const ConvPc& pc,device const float* bs,int oc) 
         const int li = min(LI, cg - 1);                                        \
         const int xb = plane + li * pc.h * pc.w;                               \
         const int wb = li * CT_TAPS;                                           \
+        _Pragma("unroll")                                                      \
         for (int k = 0; k < CT_NAS; ++k)                                       \
             RL[k] = (LI) < cg ? ZQ(wt[wb + arow[k]]) : 0.f;                    \
+        _Pragma("unroll")                                                      \
         for (int k = 0; k < CT_NSLOT; ++k) {                                   \
             const float r = ZQ(x[xb + xoff[k]]);                               \
             RL[CT_NAS + k] = xval[k] ? r : 0.f;                                \
@@ -1291,11 +1293,13 @@ float tile2_ep(float v,constant const ConvPc& pc,device const float* bs,int oc) 
     }
 #define Z2_STORE(RS, SB)                                                       \
     {                                                                          \
+        _Pragma("unroll")                                                      \
         for (int k = 0; k < CT_NAS; ++k) {                                     \
             const int e = min(tid + k * 256, CT_BM * CT_TAPS), oc = e % CT_BM; \
             threadgroup float* d = (threadgroup float*)&sAv[SB][e / CT_BM][oc >> 2] + (oc & 3); \
             *d = RS[k];                                                        \
         }                                                                      \
+        _Pragma("unroll")                                                      \
         for (int k = 0; k < CT_NSLOT; ++k) {                                   \
             const int e = min(tr + k * step, CT_TAPS);                         \
             threadgroup float* d = (threadgroup float*)&sBv[SB][e][pj >> 2] + (pj & 3); \
@@ -1304,29 +1308,36 @@ float tile2_ep(float v,constant const ConvPc& pc,device const float* bs,int oc) 
     }
 #define Z2_MAC(Q, CB)                                                          \
     {                                                                          \
+        _Pragma("unroll")                                                      \
         for (int t = 0; t < CT_TAPS; ++t) {                                    \
             float a[CT_TM], b[CT_TN];                                          \
             if (CT_TM % 4 == 0) {                                              \
+                _Pragma("unroll")                                              \
                 for (int u = 0; u < CT_TM / 4; ++u) {                          \
                     const float4 v = sAv[CB][t][CT_TM / 4 * lr + u];           \
                     a[4 * u] = v.x; a[4 * u + 1] = v.y;                        \
                     a[4 * u + 2] = v.z; a[4 * u + 3] = v.w;                    \
                 }                                                              \
             } else {                                                           \
+                _Pragma("unroll")                                              \
                 for (int u = 0; u < CT_TM; ++u)                                \
                     a[u] = sAv[CB][t][(CT_TM * lr + u) >> 2][CT_TM * lr + u & 3]; \
             }                                                                  \
             if (CT_TN % 4 == 0) {                                              \
+                _Pragma("unroll")                                              \
                 for (int u = 0; u < CT_TN / 4; ++u) {                          \
                     const float4 v = sBv[CB][t][CT_TN / 4 * lc + u];           \
                     b[4 * u] = v.x; b[4 * u + 1] = v.y;                        \
                     b[4 * u + 2] = v.z; b[4 * u + 3] = v.w;                    \
                 }                                                              \
             } else {                                                           \
+                _Pragma("unroll")                                              \
                 for (int u = 0; u < CT_TN; ++u)                                \
                     b[u] = sBv[CB][t][(CT_TN * lc + u) >> 2][CT_TN * lc + u & 3]; \
             }                                                                  \
+            _Pragma("unroll")                                                  \
             for (int u = 0; u < CT_TM; ++u)                                    \
+                _Pragma("unroll")                                              \
                 for (int v = 0; v < CT_TN; ++v)                                \
                     acc[u][v] += a[u] * b[v];                                  \
         }                                                                      \
@@ -1361,6 +1372,7 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
  threadgroup float4 sAv[2][CT_TAPS + 1][CT_BM / 4];
  threadgroup float4 sBv[2][CT_TAPS + 1][CT_BN / 4];
  int arow[CT_NAS];
+ _Pragma("unroll")
  for (int k = 0; k < CT_NAS; ++k) {
    const int e = tid + k * 256;
    int row = oc0 + e % CT_BM;
@@ -1369,6 +1381,7 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
  }
  int xoff[CT_NSLOT];
  bool xval[CT_NSLOT];
+ _Pragma("unroll")
  for (int k = 0; k < CT_NSLOT; ++k) {
    const int e = tr + k * step;
    const int ih = base_row + e / 3;
@@ -1378,7 +1391,9 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
            + (iw < 0 ? 0 : (iw >= pc.w ? pc.w - 1 : iw));
  }
  float acc[CT_TM][CT_TN];
+ _Pragma("unroll")
  for (int i = 0; i < CT_TM; ++i)
+   _Pragma("unroll")
    for (int j = 0; j < CT_TN; ++j) acc[i][j] = 0.f;
  float r0[CT_SLOTS], r1[CT_SLOTS], r2[CT_SLOTS], r3[CT_SLOTS];
  Z2_LOAD(0, r0)
@@ -1401,8 +1416,10 @@ kernel void conv_tile2(device const float* x [[buffer(0)]],
    }
  }
  const int orow = grp * og + oc0 + CT_TM * lr;
+ _Pragma("unroll")
  for (int i = 0; i < CT_TM; ++i) {
    const int oc = orow + i;
+   _Pragma("unroll")
    for (int j = 0; j < CT_TN; ++j) {
      const int p = pos0 + CT_TN * lc + j;
      if (oc < (grp + 1) * og && p < spatial)
