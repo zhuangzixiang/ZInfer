@@ -21,6 +21,7 @@
 #include <array>
 #include <list>
 #include <cmath>
+#include <cstdio>
 #include <random>
 #include <vector>
 
@@ -1229,6 +1230,198 @@ kernel void convtile(device const float* x [[buffer(0)]],
  if(row+16<og && col<spatial)y[base+16*spatial]=conv_ep(acc10,pc,bias,grp*og+16+row);
  if(row+16<og && col+16<spatial)y[base+16*spatial+16]=conv_ep(acc11,pc,bias,grp*og+16+row);
 }
+)MSL";
+
+// ---- conv_tile2: VK/CUDA conv_tile 同构的 3×3 密集寄存器块内核 ----
+// 独立源串: 分块变体经源级 #define 注入(host 按代价表选), 每变体一个小库。
+// 32×8 线程组, 每线程 CT_TM×CT_TN 寄存器累加, 9 抽头编译期精确展开, 共享
+// 双缓冲 CT_DEPTH 组寄存器轮转预取; 任意步幅/填充/分组, 膨胀恒 1(路由保证)。
+// 累加次序: 通道外层/抽头内层 —— 与 convtile 相同口径的 F32 重排级差异。
+const char* kMslConvTile = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+float q_f16(float v) {
+    const uint x = as_type<uint>(v);
+    const uint s = x & 0x80000000u, e = (x >> 23) & 0xFFu, m = x & 0x7FFFFFu;
+    if (e < 113u) return as_type<float>(s);
+    if (e > 142u) return e == 255u ? v : as_type<float>(s | 0x7F800000u);
+    uint t = m >> 13;
+    if (((m >> 12) & 1u) == 1u && ((m & 0xFFFu) != 0u || (t & 1u) == 1u)) ++t;
+    const uint h = ((e - 112u) << 10) | t;
+    if (h >= 0x7C00u) return as_type<float>(s | 0x7F800000u);
+    return as_type<float>(s | (((h >> 10) + 112u) << 23) | ((h & 0x3FFu) << 13));
+}
+float q_bf16(float v) { uint x = as_type<uint>(v); x += 0x7FFFu + ((x >> 16) & 1u); return as_type<float>(x & 0xFFFF0000u); }
+float q_tf32(float v) { uint x = as_type<uint>(v); x += 0x1FFFu + ((x >> 13) & 1u); return as_type<float>(x & 0xFFFFE000u); }
+struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; int bias,act; };
+#define ZQ(v) (pc.prec == 1 ? q_f16(v) : (pc.prec == 2 ? q_bf16(v) : (pc.prec == 3 ? q_tf32(v) : (v))))
+float tile2_ep(float v,constant const ConvPc& pc,device const float* bs,int oc) {
+    if(pc.bias)v+=bs[oc];
+    if(pc.act==1)return v>0.f?v:0.f;
+    if(pc.act==2)return v/(1.f+exp(-v));
+    return v;
+}
+#ifndef CT_TM
+#define CT_TM 8
+#endif
+#ifndef CT_TN
+#define CT_TN 4
+#endif
+#ifndef CT_DEPTH
+#define CT_DEPTH 4
+#endif
+#define CT_TAPS 9
+#define CT_BM (8*CT_TM)
+#define CT_BN (32*CT_TN)
+#define CT_NAS ((CT_BM*CT_TAPS+255)/256)
+#define CT_NSLOT ((CT_BN*CT_TAPS+255)/256)
+#define CT_SLOTS (CT_NAS+CT_NSLOT)
+
+#define Z2_LOAD(LI, RL)                                                        \
+    {                                                                          \
+        const int li = min(LI, cg - 1);                                        \
+        const int xb = plane + li * pc.h * pc.w;                               \
+        const int wb = li * CT_TAPS;                                           \
+        for (int k = 0; k < CT_NAS; ++k)                                       \
+            RL[k] = (LI) < cg ? ZQ(wt[wb + arow[k]]) : 0.f;                    \
+        for (int k = 0; k < CT_NSLOT; ++k) {                                   \
+            const float r = ZQ(x[xb + xoff[k]]);                               \
+            RL[CT_NAS + k] = xval[k] ? r : 0.f;                                \
+        }                                                                      \
+    }
+#define Z2_STORE(RS, SB)                                                       \
+    {                                                                          \
+        for (int k = 0; k < CT_NAS; ++k) {                                     \
+            const int e = min(tid + k * 256, CT_BM * CT_TAPS), oc = e % CT_BM; \
+            threadgroup float4& d4 = sAv[SB][e / CT_BM][oc >> 2];              \
+            if ((oc & 3) == 0) d4.x = RS[k];                                   \
+            else if ((oc & 3) == 1) d4.y = RS[k];                              \
+            else if ((oc & 3) == 2) d4.z = RS[k];                              \
+            else d4.w = RS[k];                                                 \
+        }                                                                      \
+        for (int k = 0; k < CT_NSLOT; ++k) {                                   \
+            const int e = min(tr + k * step, CT_TAPS), g4 = pj >> 2;           \
+            threadgroup float4& d4 = sBv[SB][e][g4];                           \
+            if ((pj & 3) == 0) d4.x = RS[CT_NAS + k];                          \
+            else if ((pj & 3) == 1) d4.y = RS[CT_NAS + k];                     \
+            else if ((pj & 3) == 2) d4.z = RS[CT_NAS + k];                     \
+            else d4.w = RS[CT_NAS + k];                                        \
+        }                                                                      \
+    }
+#define Z2_MAC(Q, CB)                                                          \
+    {                                                                          \
+        for (int t = 0; t < CT_TAPS; ++t) {                                    \
+            float a[CT_TM], b[CT_TN];                                          \
+            if (CT_TM % 4 == 0) {                                              \
+                for (int u = 0; u < CT_TM / 4; ++u) {                          \
+                    const float4 v = sAv[CB][t][CT_TM / 4 * lr + u];           \
+                    a[4 * u] = v.x; a[4 * u + 1] = v.y;                        \
+                    a[4 * u + 2] = v.z; a[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                for (int u = 0; u < CT_TM; ++u)                                \
+                    a[u] = sAv[CB][t][(CT_TM * lr + u) >> 2][CT_TM * lr + u & 3]; \
+            }                                                                  \
+            if (CT_TN % 4 == 0) {                                              \
+                for (int u = 0; u < CT_TN / 4; ++u) {                          \
+                    const float4 v = sBv[CB][t][CT_TN / 4 * lc + u];           \
+                    b[4 * u] = v.x; b[4 * u + 1] = v.y;                        \
+                    b[4 * u + 2] = v.z; b[4 * u + 3] = v.w;                    \
+                }                                                              \
+            } else {                                                           \
+                for (int u = 0; u < CT_TN; ++u)                                \
+                    b[u] = sBv[CB][t][(CT_TN * lc + u) >> 2][CT_TN * lc + u & 3]; \
+            }                                                                  \
+            for (int u = 0; u < CT_TM; ++u)                                    \
+                for (int v = 0; v < CT_TN; ++v)                                \
+                    acc[u][v] += a[u] * b[v];                                  \
+        }                                                                      \
+    }
+#define Z2_STEP(Q, CB, RS, LI, RL)                                             \
+    {                                                                          \
+        Z2_MAC(Q, CB)                                                          \
+        Z2_STORE(RS, 1 - (CB))                                                 \
+        Z2_LOAD(LI, RL)                                                        \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                      \
+    }
+
+kernel void conv_tile2(device const float* x [[buffer(0)]],
+ device const float* wt [[buffer(1)]], device const float* bs [[buffer(2)]],
+ device float* y [[buffer(3)]], constant const ConvPc& pc [[buffer(8)]],
+ uint3 wg [[threadgroup_position_in_grid]], uint3 tp [[thread_position_in_threadgroup]]) {
+ const int tid = int(tp.y) * 32 + int(tp.x);
+ const int lr = int(tp.y), lc = int(tp.x);
+ const int cg = pc.c / pc.g, og = pc.o / pc.g, spatial = pc.ho * pc.wo;
+ const int bn = int(wg.z) / pc.g, grp = int(wg.z) % pc.g;
+ const int oc0 = int(wg.y) * CT_BM, pos0 = int(wg.x) * CT_BN;
+ const int pj = tid % CT_BN;
+ const int tr = tid / CT_BN, step = 256 / CT_BN;
+ const bool pos_ok = pos0 + pj < spatial;
+ int base_row = 0, base_col = 0;
+ if (pos_ok) {
+   const int hpo = (pos0 + pj) / pc.wo, wpo = (pos0 + pj) - hpo * pc.wo;
+   base_row = hpo * pc.sh - pc.ph;
+   base_col = wpo * pc.sw - pc.pw;
+ }
+ const int plane = (bn * pc.c + grp * cg) * pc.h * pc.w;
+ threadgroup float4 sAv[2][CT_TAPS + 1][CT_BM / 4];
+ threadgroup float4 sBv[2][CT_TAPS + 1][CT_BN / 4];
+ int arow[CT_NAS];
+ for (int k = 0; k < CT_NAS; ++k) {
+   const int e = tid + k * 256;
+   int row = oc0 + e % CT_BM;
+   row = row < og ? row : og - 1;
+   arow[k] = e < CT_BM * CT_TAPS ? row * (cg * CT_TAPS) + e / CT_BM : 0;
+ }
+ int xoff[CT_NSLOT];
+ bool xval[CT_NSLOT];
+ for (int k = 0; k < CT_NSLOT; ++k) {
+   const int e = tr + k * step;
+   const int ih = base_row + e / 3;
+   const int iw = base_col + e % 3;
+   xval[k] = e < CT_TAPS && pos_ok && ih >= 0 && ih < pc.h && iw >= 0 && iw < pc.w;
+   xoff[k] = (ih < 0 ? 0 : (ih >= pc.h ? pc.h - 1 : ih)) * pc.w
+           + (iw < 0 ? 0 : (iw >= pc.w ? pc.w - 1 : iw));
+ }
+ float acc[CT_TM][CT_TN];
+ for (int i = 0; i < CT_TM; ++i)
+   for (int j = 0; j < CT_TN; ++j) acc[i][j] = 0.f;
+ float r0[CT_SLOTS], r1[CT_SLOTS], r2[CT_SLOTS], r3[CT_SLOTS];
+ Z2_LOAD(0, r0)
+ if (CT_DEPTH > 1) Z2_LOAD(1, r1)
+ if (CT_DEPTH > 2) Z2_LOAD(2, r2)
+ if (CT_DEPTH > 3) Z2_LOAD(3, r3)
+ Z2_STORE(r0, 0)
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ if (CT_DEPTH == 2) {
+   for (int q = 0; q < cg; q += 2) {
+     Z2_STEP(q, q & 1, r1, q + 2, r0)
+     Z2_STEP(q + 1, (q + 1) & 1, r0, q + 3, r1)
+   }
+ } else {
+   for (int q = 0; q < cg; q += 4) {
+     Z2_STEP(q, q & 1, r1, q + 4, r0)
+     Z2_STEP(q + 1, (q + 1) & 1, r2, q + 5, r1)
+     Z2_STEP(q + 2, (q + 2) & 1, r3, q + 6, r2)
+     Z2_STEP(q + 3, (q + 3) & 1, r0, q + 7, r3)
+   }
+ }
+ const int orow = grp * og + oc0 + CT_TM * lr;
+ for (int i = 0; i < CT_TM; ++i) {
+   const int oc = orow + i;
+   for (int j = 0; j < CT_TN; ++j) {
+     const int p = pos0 + CT_TN * lc + j;
+     if (oc < (grp + 1) * og && p < spatial)
+       y[(bn * pc.o + oc) * spatial + p] = tile2_ep(acc[i][j], pc, bs, oc);
+   }
+ }
+}
+)MSL";
+
+const char* kMslConvTail = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct ConvPc { int n,c,h,w,o,kh,kw,ho,wo,sh,sw,ph,pw,dh,dw,g; int prec; int bias,act; };
 
 kernel void convdw(device const float* x [[buffer(0)]],
                    device const float* g [[buffer(2)]],
@@ -1819,6 +2012,55 @@ static bool conv2d_metal_plain(KernelContext& ctx, Span<const Tensor*> in, Span<
     // Depthwise/small groups retain direct convolution: channel tiling wastes lanes there.
     if(w.size(0)/o->groups>=8 && !std::getenv("ZNN_METAL_DIRECT_CONV")) {
         const int32_t prec = int32_t(precision_code(ctx.precision));
+        // 3×3 dil1: conv_tile2(VK/CUDA conv_tile 同构寄存器块内核, 变体按
+        // 波数×K×单位代价表选 —— 表为 4070TiS 标定, M4 相对排序近似可用,
+        // Mac 重标后可调; ZNN_METAL_TILE2=0 退回 convtile 对照)
+        if (w.size(2) == 3 && w.size(3) == 3
+            && o->dilation[0] == 1 && o->dilation[1] == 1
+            && !(std::getenv("ZNN_METAL_TILE2")
+                 && std::strcmp(std::getenv("ZNN_METAL_TILE2"), "0") == 0)) {
+            struct T2 { int tm, tn, depth, cost; };
+            static const T2 t2[] = {{1, 1, 4, 100}, {1, 2, 4, 140}, {2, 1, 4, 134},
+                                    {2, 2, 4, 190}, {2, 4, 4, 177}, {4, 2, 4, 175},
+                                    {4, 4, 4, 226}, {4, 8, 2, 513}, {8, 4, 4, 333},
+                                    {8, 8, 2, 932}};
+            const int64_t og = w.size(0) / o->groups;
+            const int64_t k_len = (x.size(1) / o->groups) * 9;
+            const int64_t spatial = int64_t(y.size(2)) * y.size(3);
+            int64_t best = -1;
+            int pick = 8;
+            for (int i = 0; i < 10; ++i) {
+                const int64_t blocks = ((og + 8 * t2[i].tm - 1) / (8 * t2[i].tm))
+                                     * ((spatial + 32 * t2[i].tn - 1) / (32 * t2[i].tn))
+                                     * x.size(0);
+                const int64_t cost = ((blocks + 63) / 64) * k_len * t2[i].cost;
+                if (best < 0 || cost < best) { best = cost; pick = i; }
+            }
+            const char* forced = std::getenv("ZNN_METAL_TILE2");
+            if (forced && *forced && std::strcmp(forced, "0") != 0) {
+                int ftm = 0, ftn = 0;
+                if (std::sscanf(forced, "%dx%d", &ftm, &ftn) == 2)
+                    for (int i = 0; i < 10; ++i)
+                        if (t2[i].tm == ftm && t2[i].tn == ftn) pick = i;
+            }
+            static id<MTLComputePipelineState> t2pipe[10] = {};
+            if (!t2pipe[pick]) {
+                char defs[96];
+                std::snprintf(defs, sizeof defs,
+                              "#define CT_TM %d\n#define CT_TN %d\n#define CT_DEPTH %d\n",
+                              t2[pick].tm, t2[pick].tn, t2[pick].depth);
+                const std::string src = std::string(defs) + kMslConvTile;
+                t2pipe[pick] = device::pipeline(src.c_str(), "conv_tile2");
+            }
+            ConvPcM pc = conv_pcm(x, w, *out[0], *o, prec, bias ? 1 : 0, act);
+            const device::MBuf bufs[4] = {mbuf(x), mbuf(w),
+                                          bias ? mbuf(*bias) : mbuf(x), mbuf(*out[0])};
+            const int bm = 8 * t2[pick].tm, bn = 32 * t2[pick].tn;
+            device::dispatch_bufs(t2pipe[pick], bufs, 4, &pc, sizeof(pc),
+                MTLSizeMake(rup(pc.ho * pc.wo, bn), rup(pc.o / pc.g, bm), pc.n * pc.g),
+                MTLSizeMake(32, 8, 1));
+            return true;
+        }
         if(w.size(0)/o->groups==8 && !std::getenv("ZNN_METAL_NARROW_OFF")) {
             static id<MTLComputePipelineState> narrow=nil;
             if(!narrow)narrow=device::pipeline(kMslConv,"convtile_narrow");
