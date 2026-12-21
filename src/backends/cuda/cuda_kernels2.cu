@@ -577,6 +577,170 @@ conv_tile3x3_k(const float* __restrict__ x, const float* __restrict__ wt,
     }
 }
 
+// halo 变体(sw==1 且 WO % BN == 0 专属): 块内位置同输出行、输入列窗连续,
+// 输入侧改存"每行抽头一条 BN+2 光环行"—— MAC 时每线程每行抽头只装
+// TN+2 值滑窗, 3 个列抽头共享(b 侧共享读减半), 且协作装载列连续=全局
+// 访问合并。累加次序 3ki+kj 与基础版逐位相同。
+template <int TM, int TN, int DEPTH>
+__global__ void __launch_bounds__(256)
+conv_tile3x3h_k(const float* __restrict__ x, const float* __restrict__ wt,
+                const float* __restrict__ bs, float* __restrict__ y,
+                int n, int c, int h, int w, int o, int ho, int wo,
+                int sh, int ph, int pw, int act, int has_bias) {
+    constexpr int CT_BM = 8 * TM;
+    constexpr int CT_BN = 32 * TN;
+    constexpr int CT_NAS = (CT_BM * CT_TAPS + 255) / 256;
+    constexpr int CT_NHV = 3 * (CT_BN + 2);                  // halo 值总数
+    constexpr int CT_NHS = (CT_NHV + 255) / 256;             // 每线程 halo 槽
+    constexpr int CT_SLOTS = CT_NAS + CT_NHS;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int lr = threadIdx.y, lc = threadIdx.x;
+    const int bn = blockIdx.z;
+    const int oc0 = blockIdx.y * CT_BM, pos0 = blockIdx.x * CT_BN;
+    const int spatial = ho * wo;
+    const int ho0 = pos0 / wo;                               // 块内统一输出行
+    const int rb = ho0 * sh - ph;                            // 输入行基
+    const int cb = int(pos0 % wo) - pw;                      // 输入列基(左光环)
+    const int64_t plane = (int64_t)bn * c * h * w;
+    __shared__ float4 sAv[2][CT_TAPS + 1][CT_BM / 4];
+    __shared__ float sH[2][3][CT_BN + 2];
+    int arow[CT_NAS];
+    #pragma unroll
+    for (int k = 0; k < CT_NAS; ++k) {
+        const int e = tid + k * 256;
+        int row = oc0 + e % CT_BM;
+        row = row < o ? row : o - 1;
+        arow[k] = e < CT_BM * CT_TAPS ? row * (c * CT_TAPS) + e / CT_BM : 0;
+    }
+    // halo 槽: s = tid + k·256 → (ki, q); 行出界整行零, 列出界单点零
+    int hki[CT_NHS], hq[CT_NHS];
+    bool hval[CT_NHS];
+    int64_t hoff[CT_NHS];
+    #pragma unroll
+    for (int k = 0; k < CT_NHS; ++k) {
+        const int s = tid + k * 256;
+        const bool ok = s < CT_NHV;
+        const int ss = ok ? s : CT_NHV - 1;
+        hki[k] = ss / (CT_BN + 2);
+        hq[k] = ss - hki[k] * (CT_BN + 2);
+        const int ih = rb + hki[k], iw = cb + hq[k];
+        hval[k] = ok && ih >= 0 && ih < h && iw >= 0 && iw < w;
+        hoff[k] = (ih < 0 ? 0 : (ih >= h ? h - 1 : ih)) * (int64_t)w
+                + (iw < 0 ? 0 : (iw >= w ? w - 1 : iw));
+    }
+
+#define ZH_LOAD(LI, RL)                                                       \
+    {                                                                          \
+        const int li = min(LI, c - 1);                                         \
+        const int64_t xb = plane + (int64_t)li * h * w;                        \
+        const int64_t wb = (int64_t)li * CT_TAPS;                              \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NAS; ++k)                                       \
+            RL[k] = (LI) < c ? __ldg(wt + wb + arow[k]) : 0.f;                 \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NHS; ++k) {                                     \
+            const float r = __ldg(x + xb + hoff[k]);                           \
+            RL[CT_NAS + k] = hval[k] ? r : 0.f;                                \
+        }                                                                      \
+    }
+#define ZH_STORE(RS, SB)                                                      \
+    {                                                                          \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NAS; ++k) {                                     \
+            const int e = min(tid + k * 256, CT_BM * CT_TAPS), oc = e % CT_BM; \
+            (&sAv[SB][e / CT_BM][oc >> 2].x)[oc & 3] = RS[k];                  \
+        }                                                                      \
+        _Pragma("unroll")                                                      \
+        for (int k = 0; k < CT_NHS; ++k)                                       \
+            if (tid + k * 256 < CT_NHV)                                        \
+                sH[SB][hki[k]][hq[k]] = RS[CT_NAS + k];                        \
+    }
+#define ZH_MAC(Q, CB)                                                         \
+    {                                                                          \
+        _Pragma("unroll")                                                      \
+        for (int ki = 0; ki < 3; ++ki) {                                       \
+            float win[TN + 2];                                                 \
+            _Pragma("unroll")                                                  \
+            for (int u = 0; u < TN + 2; ++u)                                   \
+                win[u] = sH[CB][ki][TN * lc + u];                              \
+            _Pragma("unroll")                                                  \
+            for (int kj = 0; kj < 3; ++kj) {                                   \
+                float a[TM], b[TN];                                            \
+                if (TM % 4 == 0) {                                             \
+                    _Pragma("unroll")                                          \
+                    for (int u = 0; u < TM / 4; ++u) {                         \
+                        const float4 v = sAv[CB][3 * ki + kj][TM / 4 * lr + u];\
+                        a[4 * u] = v.x; a[4 * u + 1] = v.y;                    \
+                        a[4 * u + 2] = v.z; a[4 * u + 3] = v.w;                \
+                    }                                                          \
+                } else {                                                       \
+                    _Pragma("unroll")                                          \
+                    for (int u = 0; u < TM; ++u)                               \
+                        a[u] = (&sAv[CB][3 * ki + kj][(TM * lr + u) >> 2].x)[(TM * lr + u) & 3]; \
+                }                                                              \
+                _Pragma("unroll")                                              \
+                for (int u = 0; u < TN; ++u) b[u] = win[kj + u];               \
+                _Pragma("unroll")                                              \
+                for (int u = 0; u < TM; ++u)                                   \
+                    _Pragma("unroll")                                          \
+                    for (int v = 0; v < TN; ++v)                               \
+                        acc[u][v] += a[u] * b[v];                              \
+            }                                                                  \
+        }                                                                      \
+    }
+#define ZH_STEP(Q, CB, RS, LI, RL)                                            \
+    {                                                                          \
+        ZH_MAC(Q, CB)                                                          \
+        ZH_STORE(RS, 1 - (CB))                                                 \
+        ZH_LOAD(LI, RL)                                                        \
+        __syncthreads();                                                       \
+    }
+
+    float acc[TM][TN];
+    #pragma unroll
+    for (int i = 0; i < TM; ++i)
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
+
+    float r0[CT_SLOTS], r1[CT_SLOTS], r2[CT_SLOTS], r3[CT_SLOTS];
+    ZH_LOAD(0, r0)
+    if (DEPTH > 1) ZH_LOAD(1, r1)
+    if (DEPTH > 2) ZH_LOAD(2, r2)
+    if (DEPTH > 3) ZH_LOAD(3, r3)
+    ZH_STORE(r0, 0)
+    __syncthreads();
+    if (DEPTH == 2) {
+        for (int q = 0; q < c; q += 2) {
+            ZH_STEP(q, q & 1, r1, q + 2, r0)
+            ZH_STEP(q + 1, (q + 1) & 1, r0, q + 3, r1)
+        }
+    } else {
+        for (int q = 0; q < c; q += 4) {
+            ZH_STEP(q, q & 1, r1, q + 4, r0)
+            ZH_STEP(q + 1, (q + 1) & 1, r2, q + 5, r1)
+            ZH_STEP(q + 2, (q + 2) & 1, r3, q + 6, r2)
+            ZH_STEP(q + 3, (q + 3) & 1, r0, q + 7, r3)
+        }
+    }
+
+    const int orow = oc0 + TM * lr;
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int oc = orow + i;
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int p = pos0 + TN * lc + j;
+            if (oc < o && p < spatial) {
+                float v = acc[i][j];
+                if (has_bias) v += __ldg(bs + oc);
+                y[((int64_t)bn * o + oc) * spatial + p] =
+                    act == 1 ? fmaxf(v, 0.f)
+                             : act == 2 ? v / (1.f + __expf(-v)) : v;
+            }
+        }
+    }
+}
+
 // NCHW im2col: adjacent threads visit adjacent spatial positions. Columns
 // are [N, C*KH*KW, HO*WO], allowing W*col to write NCHW directly.
 __global__ void im2col_k(const float* x, float* col,
@@ -761,8 +925,27 @@ void conv2d_cuda(KernelContext& ctx, Span<const Tensor*> in, Span<Tensor*> out,
                 o->stride[0], o->stride[1], o->pad[0], o->pad[1],
                 act, bias ? 1 : 0);
         };
+        // halo 变体: sw==1 且块整行(WO % BN == 0)时 b 侧共享读减半(滑窗复用)
+        auto launch_h = [&](auto kern) {
+            kern<<<grid, dim3(32, 8), 0, znn::cuda_backend::stream()>>>(
+                dptr(x), dptr(w), bias ? dptr(bias) : nullptr, dptr(y),
+                N, C, H, W, O, HO, WO,
+                o->stride[0], o->pad[0], o->pad[1],
+                act, bias ? 1 : 0);
+        };
+        const bool halo = o->stride[1] == 1 && WO % (32 * tn) == 0;
         // DEPTH 随分块槽数: (NAS+NSLOT) ≤8 → 4 档, 否则 2 档(寄存器预算)
-        if (tm == 8 && tn == 4)       launch(conv_tile3x3_k<8, 4, 4>);
+        if (halo) {
+            if (tm == 8 && tn == 4)       launch_h(conv_tile3x3h_k<8, 4, 4>);
+            else if (tm == 4 && tn == 4)  launch_h(conv_tile3x3h_k<4, 4, 4>);
+            else if (tm == 2 && tn == 4)  launch_h(conv_tile3x3h_k<2, 4, 4>);
+            else if (tm == 4 && tn == 2)  launch_h(conv_tile3x3h_k<4, 2, 4>);
+            else if (tm == 2 && tn == 2)  launch_h(conv_tile3x3h_k<2, 2, 4>);
+            else if (tm == 1 && tn == 2)  launch_h(conv_tile3x3h_k<1, 2, 4>);
+            else if (tm == 2 && tn == 1)  launch_h(conv_tile3x3h_k<2, 1, 4>);
+            else if (tm == 4 && tn == 8)  launch_h(conv_tile3x3h_k<4, 8, 2>);
+            else                          launch_h(conv_tile3x3h_k<8, 8, 2>);
+        } else if (tm == 8 && tn == 4)       launch(conv_tile3x3_k<8, 4, 4>);
         else if (tm == 4 && tn == 4)  launch(conv_tile3x3_k<4, 4, 4>);
         else if (tm == 2 && tn == 4)  launch(conv_tile3x3_k<2, 4, 4>);
         else if (tm == 4 && tn == 2)  launch(conv_tile3x3_k<4, 2, 4>);
