@@ -96,6 +96,12 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
                       int KH, int KW, int HO, int WO,
                       int sh, int sw, int ph, int pw, int dh, int dw_, int G);
 
+// NCHW gradient -> [1,C,1,1] bias gradient in one kernel (used by Add grad
+// when one input is a channel bias).
+#if defined(ZNN_CUDA)
+Tensor reduce_bias_cuda(const Tensor& g);
+#endif
+
 // ---- 共享 GEMM 原语(cuBLAS 委托, 实现: cuda_gemm.cu) ----
 // 行主序 C[M,N] = A[M,K] × op(B); ld 为行距(列切片时传母矩阵整宽);
 // b_transposed=true 时 B 按 [N,K] 行主序传入(× w^T, 权重布局免转置拷贝)
@@ -110,6 +116,14 @@ bool gemm_batched_cuda(const float* A, int lda, long long sa,
                        float* C, int ldc, long long sc,
                        int M, int N, int K, int batch,
                        bool b_transposed, Precision p);
+// FP32 training fast paths used by conv2d_grad_cuda.
+// C[M,N] = A^T[M,K] * B[K,N], with A stored row-major [K,M].
+bool gemm_cuda_at(const float* A, int lda, const float* B, int ldb,
+                  float* C, int ldc, int M, int N, int K);
+// C[M,N] = A[M,K] * B^T[K,N], with B stored row-major [N,K].
+// accumulate=true adds into C (beta=1); false overwrites (beta=0).
+bool gemm_cuda_bt(const float* A, int lda, const float* B, int ldb,
+                  float* C, int ldc, int M, int N, int K, bool accumulate);
 #endif
 
 // ---- 优化器 CUDA 入口(审计修复2) ----

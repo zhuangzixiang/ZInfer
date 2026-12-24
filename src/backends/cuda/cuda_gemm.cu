@@ -235,5 +235,39 @@ bool gemm_batched_cuda(const float* A, int lda, long long sa,
         == CUBLAS_STATUS_SUCCESS;
 }
 
+static void ensure_training_gemm_stream() {
+    static const bool bound = [] {
+        if (dynlib::cublas_set_stream)
+            dynlib::cublas_set_stream(dynlib::cublas_handle,
+                                      cudaStream_t(znn::cuda_backend::stream()));
+        return true;
+    }();
+    (void)bound;
+}
+
+bool gemm_cuda_at(const float* A, int lda, const float* B, int ldb,
+                  float* C, int ldc, int M, int N, int K) {
+    if (!dynlib::available_cublas()) return false;
+    ensure_training_gemm_stream();
+    const float alpha = 1.0f, beta = 0.0f;
+    // C_row = A^T * B.  In col-major terms: C^T = B^T * A.
+    return dynlib::cublas_sgemm(
+               dynlib::cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+               N, M, K, &alpha, B, ldb, A, lda, &beta, C, ldc)
+        == CUBLAS_STATUS_SUCCESS;
+}
+
+bool gemm_cuda_bt(const float* A, int lda, const float* B, int ldb,
+                  float* C, int ldc, int M, int N, int K, bool accumulate) {
+    if (!dynlib::available_cublas()) return false;
+    ensure_training_gemm_stream();
+    const float alpha = 1.0f, beta = accumulate ? 1.0f : 0.0f;
+    // C_row = A * B^T, B stored row-major [N,K].
+    return dynlib::cublas_sgemm(
+               dynlib::cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+               N, M, K, &alpha, B, ldb, A, lda, &beta, C, ldc)
+        == CUBLAS_STATUS_SUCCESS;
+}
+
 } // namespace cuda_backend
 } // namespace znn

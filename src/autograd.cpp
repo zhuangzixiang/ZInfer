@@ -1,9 +1,17 @@
 // autograd.cpp — 可微计算图(TensorTape)实现
 // 铁律: 梯度规则经算子组合自动走当前后端, 无 CPU 桥接
 #include "autograd.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include "znn_internal.hpp"
+#if defined(ZNN_CUDA)
+#include "backends/cuda/cuda_backend.hpp"
+#endif
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -12,6 +20,7 @@ namespace znn {
 
 namespace {
 const bool trace_bw = std::getenv("ZNN_TRACE_BW") != nullptr;   // 反向轨迹开关
+const bool profile_bw = std::getenv("ZNN_BW_PROFILE") != nullptr;
 } // namespace
 
 void TensorTape::attach(Tensor& t, std::unique_ptr<TensorTape> node) {
@@ -72,6 +81,7 @@ void run_backward(const Tensor& loss) {
     std::vector<std::pair<const Tensor*, TensorTape*>> order;
     std::unordered_set<const void*> seen;
     collect(loss, seen, order);
+    std::unordered_map<std::string, std::pair<double, int>> stats;
 
     for (auto it = order.rbegin(); it != order.rend(); ++it) {   // 逆拓扑
         const Tensor& owner = *it->first;
@@ -105,7 +115,20 @@ void run_backward(const Tensor& loss) {
         if (trace_bw) {
             std::fprintf(stderr, "[bw:%s nin=%d] ", n->op->name, (int)nin);
         }
+        const auto t0 = profile_bw ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
         n->op->grad(ctx);
+        if (profile_bw) {
+            // Force completion so the per-op time reflects GPU execution, not
+            // just kernel enqueue latency.
+            (void)target.item<float>();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            auto& s = stats[n->op->name];
+            s.first += ms;
+            s.second += 1;
+        }
         if (trace_bw) {
             std::fprintf(stderr, "[done] ");
         }
@@ -120,12 +143,38 @@ void run_backward(const Tensor& loss) {
         }
     }
     Runtime::set_grad_enabled(was_enabled);
+    if (profile_bw) {
+        std::vector<std::pair<double, std::string>> ranked;
+        ranked.reserve(stats.size());
+        for (const auto& kv : stats) {
+            ranked.emplace_back(kv.second.first, kv.first);
+        }
+        std::sort(ranked.begin(), ranked.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& r : ranked) {
+            const auto& s = stats[r.second];
+            std::fprintf(stderr, "[bwprofile] %-14s total=%.2fms n=%d avg=%.3fms\n",
+                         r.second.c_str(), r.first, s.second, r.first / s.second);
+        }
+        std::fflush(stderr);
+    }
 }
 
 Tensor BackwardContext::reduce_to(const Tensor& grad, const Shape& target_shape) {
     if (grad.shape() == target_shape) {
         return grad;
     }
+#if defined(ZNN_CUDA)
+    // Channel-bias broadcast (the common NCHW + [1,C,1,1] case) would
+    // otherwise do three separate full-tensor sum kernels.  Reduce N,H,W in
+    // one kernel and return [1,C,1,1].
+    if (grad.device() == Device::CUDA && grad.is_contiguous() &&
+        grad.dim_count() == 4 && target_shape.rank == 4 &&
+        target_shape.dims[0] == 1 && target_shape.dims[2] == 1 &&
+        target_shape.dims[3] == 1 && target_shape.dims[1] == grad.size(1)) {
+        return cuda_backend::reduce_bias_cuda(grad);
+    }
+#endif
     Tensor g = grad;
     while (g.dim_count() > target_shape.rank) {            // 去掉前导维
         g = Tensor::sum(g, 0, false);

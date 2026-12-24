@@ -1193,12 +1193,62 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
                       int N, int C, int H, int W, int O,
                       int KH, int KW, int HO, int WO,
                       int sh, int sw, int ph, int pw, int dh, int dw_, int G) {
+    static const bool fast_env = [] {
+        const char *v = std::getenv("ZNN_CONV_GRAD_FAST");
+        return !v || std::string(v) != "0";
+    }();
+    // 1x1 dense conv is a GEMM.  The direct dw/dx kernels below are correct
+    // but many-times slower than cuBLAS, and NAFNet training is dominated by
+    // these 1x1 gradients.  Use cuBLAS for the common training shape; fall
+    // back to the naive kernels if cuBLAS is unavailable.
+    if (fast_env && G == 1 && KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
+        ph == 0 && pw == 0 && HO == H && WO == W) {
+        const int spatial = H * W;
+        bool ok = true;
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_bt(g + int64_t(n) * O * spatial, spatial,
+                              x + int64_t(n) * C * spatial, spatial,
+                              dw, C, O, C, spatial, n > 0);
+        }
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_at(w, C,
+                              g + int64_t(n) * O * spatial, spatial,
+                              dx + int64_t(n) * C * spatial, spatial,
+                              C, spatial, O);
+        }
+        if (ok) return;
+    }
     const int64_t dw_total = (int64_t)O * (C / G) * KH * KW;
     conv2d_dw_k<<<(int)((dw_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
         x, g, dw, N, C, H, W, O, KH, KW, HO, WO, sh, sw, ph, pw, dh, dw_, G);
     const int64_t dx_total = (int64_t)N * C * H * W;
     conv2d_dx_k<<<(int)((dx_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
         g, w, dx, N, C, H, W, O, KH, KW, HO, WO, sh, sw, ph, pw, dh, dw_, G);
+}
+
+__global__ void reduce_bias_k(const float* g, float* out, int N, int C, int HW) {
+    const int c = blockIdx.x;
+    float sum = 0.f;
+    for (int n = 0; n < N; ++n) {
+        const float* p = g + (size_t(n) * C + c) * HW;
+        for (int i = threadIdx.x; i < HW; i += blockDim.x) sum += p[i];
+    }
+    __shared__ float sm[256];
+    sm[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) sm[threadIdx.x] += sm[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[c] = sm[0];
+}
+
+Tensor reduce_bias_cuda(const Tensor& g) {
+    const int64_t N = g.size(0), C = g.size(1), H = g.size(2), W = g.size(3);
+    Tensor out = Tensor::empty(Shape{1, C, 1, 1}, DType::F32, Device::CUDA);
+    reduce_bias_k<<<static_cast<unsigned>(C), 256, 0, znn::cuda_backend::stream()>>>(
+        dptr_const(g), dptr(out), int(N), int(C), int(H * W));
+    return out;
 }
 
 } // namespace cuda_backend
