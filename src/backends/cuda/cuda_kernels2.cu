@@ -5,6 +5,9 @@
 // (逐元素与 GEMM 见 cuda_kernels.cu)
 // ============================================================================
 #include <cuda_runtime.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace znn {
@@ -15,6 +18,25 @@ struct PoolCallOptions {
     Shape kernel;
 };
 namespace cuda_backend {
+
+namespace {
+// Optional diagnostic: time 1x1 dense dW vs dX in conv2d_grad_cuda.
+struct ConvGradProfile {
+    double dw_ms = 0.0, dx_ms = 0.0;
+    int calls = 0;
+    ~ConvGradProfile() {
+        if (std::getenv("ZNN_CONV_GRAD_PROFILE") && calls > 0)
+            std::fprintf(stderr, "[conv_grad_profile] 1x1 calls=%d dW=%.2fms dX=%.2fms\n",
+                         calls, dw_ms, dx_ms);
+    }
+};
+ConvGradProfile g_conv_grad_profile;
+
+inline void profile_sync(znn::cuda_backend::cuda_stream_raw s) {
+    cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(s));
+}
+
+} // namespace
 
 namespace {
 
@@ -1212,6 +1234,8 @@ __global__ void down_2x2_col2im_k(const float* col, float* dx,
     dx[i] = col[(size_t(n) * (C * 4) + ck) * (HO * WO) + ho * WO + wo];
 }
 
+
+
 __global__ void depthwise3x3_dx_k(const float* g, const float* w, float* dx,
                                   int N, int C, int H, int W) {
     const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
@@ -1342,19 +1366,51 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
     if (fast_env && G == 1 && KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
         ph == 0 && pw == 0 && HO == H && WO == W) {
         const int spatial = H * W;
+        const bool prof = std::getenv("ZNN_CONV_GRAD_PROFILE") != nullptr;
+        using Clock = std::chrono::steady_clock;
+        auto t0 = Clock::now();
+        if (prof) profile_sync(stream());
         bool ok = true;
         for (int n = 0; n < N && ok; ++n) {
             ok = gemm_cuda_bt(g + int64_t(n) * O * spatial, spatial,
                               x + int64_t(n) * C * spatial, spatial,
                               dw, C, O, C, spatial, n > 0);
         }
-        for (int n = 0; n < N && ok; ++n) {
-            ok = gemm_cuda_at(w, C,
-                              g + int64_t(n) * O * spatial, spatial,
-                              dx + int64_t(n) * C * spatial, spatial,
-                              C, spatial, O);
+        if (prof) {
+            profile_sync(stream());
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            g_conv_grad_profile.dw_ms += ms;
         }
-        if (ok) return;
+        auto tx = Clock::now();
+        if (prof) profile_sync(stream());
+        bool okx = ok;
+        if (okx && N > 1) {
+            // dX = W^T * G for all N batches.  W is shared (sa=0); one
+            // batched GEMM avoids N separate cuBLAS calls per 1x1 conv.
+            okx = gemm_batched_at(w, C, 0,
+                                  g, spatial, int64_t(O) * spatial,
+                                  dx, spatial, int64_t(C) * spatial,
+                                  C, spatial, O, N);
+        }
+        if (okx && N == 1) {
+            okx = gemm_cuda_at(w, C, g, spatial, dx, spatial, C, spatial, O);
+        }
+        if (!okx) {
+            okx = true;
+            for (int n = 0; n < N && okx; ++n) {
+                okx = gemm_cuda_at(w, C,
+                                   g + int64_t(n) * O * spatial, spatial,
+                                   dx + int64_t(n) * C * spatial, spatial,
+                                   C, spatial, O);
+            }
+        }
+        if (prof) {
+            profile_sync(stream());
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tx).count();
+            g_conv_grad_profile.dx_ms += ms;
+            ++g_conv_grad_profile.calls;
+        }
+        if (ok && okx) return;
     }
     const int64_t dw_total = (int64_t)O * (C / G) * KH * KW;
     conv2d_dw_k<<<(int)((dw_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
@@ -1362,6 +1418,47 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
     const int64_t dx_total = (int64_t)N * C * H * W;
     conv2d_dx_k<<<(int)((dx_total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
         g, w, dx, N, C, H, W, O, KH, KW, HO, WO, sh, sw, ph, pw, dh, dw_, G);
+}
+
+__global__ void mul_grad_channel_k(const float* g, const float* a, const float* b,
+                                   float* ga, float* gb,
+                                   int N, int C, int HW, bool per_batch) {
+    __shared__ float sh[256];
+    const int tid = threadIdx.x;
+    const int nc = blockIdx.x;
+    const int n = nc / C;
+    const int c = nc - n * C;
+    const float bv = b[per_batch ? nc : c];
+    const float* gp = g + (size_t(nc) * HW);
+    const float* ap = a + (size_t(nc) * HW);
+    float* gap = ga + (size_t(nc) * HW);
+    float sum = 0.f;
+    for (int p = tid; p < HW; p += blockDim.x) {
+        const float gv = gp[p];
+        gap[p] = gv * bv;
+        sum += gv * ap[p];
+    }
+    sh[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (per_batch) gb[nc] = sh[0];
+        else atomicAdd(gb + c, sh[0]);
+    }
+    (void)N;
+}
+
+void mul_grad_channel_cuda(const float* g, const float* a, const float* b,
+                           float* ga, float* gb,
+                           int N, int C, int H, int W, bool per_batch) {
+    const int HW = H * W;
+    if (!per_batch) memset0(gb, size_t(C) * sizeof(float));
+    mul_grad_channel_k<<<unsigned(N * C), 256, 0,
+                         znn::cuda_backend::stream()>>>(
+        g, a, b, ga, gb, N, C, HW, per_batch);
 }
 
 __global__ void reduce_bias_k(const float* g, float* out, int N, int C, int HW) {

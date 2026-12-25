@@ -74,6 +74,70 @@ static bool check_bias_add() {
     return dx < 1e-4f && db < 1e-4f;
 }
 
+static bool check_mul_channel(int N, int C, int H, int W, bool per_batch,
+                              bool channel_first, unsigned seed) {
+    Tensor x = Tensor::randn({N, C, H, W}, seed);
+    Tensor b = Tensor::randn({per_batch ? (int64_t)N : 1, C, 1, 1}, seed + 1);
+    Tensor g = Tensor::randn({N, C, H, W}, seed + 2);
+
+    Tensor xc = x.clone(), bc = b.clone(), gc = g.clone();
+    xc.requires_grad(true);
+    bc.requires_grad(true);
+    Tensor yc = channel_first ? Tensor::mul(bc, xc) : Tensor::mul(xc, bc);
+    Tensor lc = Tensor::sum(Tensor::mul(yc, gc).flatten(), -1);
+    lc.backward();
+
+    Tensor xg = x.clone().to_device(Device::CUDA);
+    Tensor bg = b.clone().to_device(Device::CUDA);
+    Tensor gg = g.to_device(Device::CUDA);
+    xg.requires_grad(true);
+    bg.requires_grad(true);
+    Tensor yg = channel_first ? Tensor::mul(bg, xg) : Tensor::mul(xg, bg);
+    Tensor lg = Tensor::sum(Tensor::mul(yg, gg).flatten(), -1);
+    lg.backward();
+
+    const float dx = max_diff(xc.grad(), xg.grad().to_device(Device::CPU));
+    const float db = max_diff(bc.grad(), bg.grad().to_device(Device::CPU));
+    std::printf("mul-channel N=%d C=%d per_batch=%d first=%d dx=%.6g db=%.6g\n",
+                N, C, int(per_batch), int(channel_first), dx, db);
+    return dx < 2e-4f && db < 2e-4f;
+}
+
+static bool check_conv_bias(int N, int C, int H, int W, int O, unsigned seed) {
+    Conv2dOptions o;
+    o.pad = Shape{1, 1};
+    Tensor x = Tensor::randn({N, C, H, W}, seed);
+    Tensor w = Tensor::randn({O, C, 3, 3}, seed + 1);
+    Tensor b = Tensor::randn({O}, seed + 2);
+    Tensor g = Tensor::randn({N, O, H, W}, seed + 3);
+
+    Tensor xc = x.clone(), wc = w.clone(), bc = b.clone(), gc = g.clone();
+    xc.requires_grad(true);
+    wc.requires_grad(true);
+    bc.requires_grad(true);
+    Tensor yc = Tensor::conv2d(xc, wc, bc, o);
+    Tensor lc = Tensor::sum(Tensor::mul(yc, gc).flatten(), -1);
+    lc.backward();
+
+    Tensor xg = x.clone().to_device(Device::CUDA);
+    Tensor wg = w.clone().to_device(Device::CUDA);
+    Tensor bg = b.clone().to_device(Device::CUDA);
+    Tensor gg = g.to_device(Device::CUDA);
+    xg.requires_grad(true);
+    wg.requires_grad(true);
+    bg.requires_grad(true);
+    Tensor yg = Tensor::conv2d(xg, wg, bg, o);
+    Tensor lg = Tensor::sum(Tensor::mul(yg, gg).flatten(), -1);
+    lg.backward();
+
+    const float dx = max_diff(xc.grad(), xg.grad().to_device(Device::CPU));
+    const float dw = max_diff(wc.grad(), wg.grad().to_device(Device::CPU));
+    const float db = max_diff(bc.grad(), bg.grad().to_device(Device::CPU));
+    std::printf("conv-bias N=%d C=%d O=%d  dx_max=%.6g dw_max=%.6g db_max=%.6g\n",
+                N, C, O, dx, dw, db);
+    return dx < 2e-4f && dw < 2e-4f && db < 2e-4f;
+}
+
 static bool check_ln(int N, int C, int H, int W, unsigned seed) {
     const double eps = 1e-6;
     Tensor x = Tensor::randn({N, C, H, W}, seed);
@@ -182,6 +246,12 @@ int main() {
         ok = check_1x1(2, 16, 8, 8, 12, 100) && ok;
         ok = check_1x1(4, 64, 16, 16, 64, 200) && ok;
         ok = check_bias_add() && ok;
+        ok = check_mul_channel(2, 8, 8, 8, false, false, 320) && ok;
+        ok = check_mul_channel(2, 8, 8, 8, true, false, 325) && ok;
+        ok = check_mul_channel(2, 8, 8, 8, false, true, 330) && ok;
+        ok = check_mul_channel(2, 8, 8, 8, true, true, 335) && ok;
+        ok = check_conv_bias(2, 8, 8, 8, 12, 350) && ok;
+        ok = check_conv_bias(2, 32, 16, 16, 32, 375) && ok;
         ok = check_ln(2, 32, 8, 8, 300) && ok;
         ok = check_ln(2, 64, 16, 16, 400) && ok;
         ok = check_ln(2, 256, 8, 8, 500) && ok;

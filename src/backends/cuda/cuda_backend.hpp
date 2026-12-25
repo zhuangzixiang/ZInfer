@@ -105,6 +105,11 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
 // when one input is a channel bias).
 #if defined(ZNN_CUDA)
 Tensor reduce_bias_cuda(const Tensor& g);
+// Fused Mul backward when one operand is a channel-broadcast bias
+// (shape [1,C,1,1] or [N,C,1,1]) and the other is full NCHW.
+void mul_grad_channel_cuda(const float* g, const float* a, const float* b,
+                           float* ga, float* gb,
+                           int N, int C, int H, int W, bool per_batch);
 #endif
 
 // ---- 共享 GEMM 原语(cuBLAS 委托, 实现: cuda_gemm.cu) ----
@@ -125,6 +130,12 @@ bool gemm_batched_cuda(const float* A, int lda, long long sa,
 // C[M,N] = A^T[M,K] * B[K,N], with A stored row-major [K,M].
 bool gemm_cuda_at(const float* A, int lda, const float* B, int ldb,
                   float* C, int ldc, int M, int N, int K);
+// Batched C[M,N] = A^T[M,K] * B[K,N] (A row-major [K,M], A batch stride
+// may be 0 for shared 1x1 weights).  FP32 only; false -> caller loops.
+bool gemm_batched_at(const float* A, int lda, long long sa,
+                     const float* B, int ldb, long long sb,
+                     float* C, int ldc, long long sc,
+                     int M, int N, int K, int batch);
 // C[M,N] = A[M,K] * B^T[K,N], with B stored row-major [N,K].
 // accumulate=true adds into C (beta=1); false overwrites (beta=0).
 bool gemm_cuda_bt(const float* A, int lda, const float* B, int ldb,

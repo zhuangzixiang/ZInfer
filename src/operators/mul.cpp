@@ -2,7 +2,12 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#if defined(ZNN_CUDA)
+#include "backends/cuda/cuda_backend.hpp"
+#endif
 #include <Eigen/Dense>
+#include <cstdlib>
+#include <string>
 
 namespace znn {
 
@@ -43,10 +48,54 @@ static void mul_cpu(KernelContext& c, Span<const Tensor*> in, Span<Tensor*> out,
 
 static void mul_grad(BackwardContext& c) {
     const Tensor& g = *c.grad_outputs[0];
-    Tensor ga = Tensor::mul(g, *c.saved_inputs[1]);
-    Tensor gb = Tensor::mul(g, *c.saved_inputs[0]);
-    *c.grad_inputs[0] = BackwardContext::reduce_to(ga, c.saved_inputs[0]->shape());
-    *c.grad_inputs[1] = BackwardContext::reduce_to(gb, c.saved_inputs[1]->shape());
+    const Tensor& a = *c.saved_inputs[0];
+    const Tensor& b = *c.saved_inputs[1];
+#if defined(ZNN_CUDA)
+    static const bool fast_mul = [] {
+        const char* v = std::getenv("ZNN_MUL_GRAD_FAST");
+        return !v || std::string(v) != "0";
+    }();
+    if (fast_mul && g.device() == Device::CUDA && g.dim_count() == 4 &&
+        g.is_contiguous() && a.is_contiguous() && b.is_contiguous()) {
+        const int64_t N = g.size(0), C = g.size(1);
+        auto is_chan = [&](const Tensor& x, bool& per_batch) {
+            const Shape& s = x.shape();
+            if (s.rank != 4 || s.dims[1] != C || s.dims[2] != 1 || s.dims[3] != 1)
+                return false;
+            if (s.dims[0] == 1) { per_batch = false; return true; }
+            if (s.dims[0] == N) { per_batch = true; return true; }
+            return false;
+        };
+        bool bpb = false;
+        const bool b_chan = is_chan(b, bpb);
+        const bool a_full = (a.shape() == g.shape());
+        const bool a_chan = !b_chan && is_chan(a, bpb);
+        const bool b_full = (b.shape() == g.shape());
+        if ((a_full && b_chan) || (b_full && a_chan)) {
+            const Tensor& full = a_full ? a : b;
+            const Tensor& chan = a_full ? b : a;
+            const bool per_batch = bpb;
+            Tensor gfull = Tensor::empty(g.shape(), DType::F32, Device::CUDA);
+            Tensor gchan = Tensor::empty(chan.shape(), DType::F32, Device::CUDA);
+            cuda_backend::mul_grad_channel_cuda(
+                cuda_ptr_const(g), cuda_ptr_const(full), cuda_ptr_const(chan),
+                cuda_ptr(gfull), cuda_ptr(gchan),
+                int(N), int(C), int(g.size(2)), int(g.size(3)), per_batch);
+            if (a_full) {
+                *c.grad_inputs[0] = std::move(gfull);
+                *c.grad_inputs[1] = std::move(gchan);
+            } else {
+                *c.grad_inputs[0] = std::move(gchan);
+                *c.grad_inputs[1] = std::move(gfull);
+            }
+            return;
+        }
+    }
+#endif
+    Tensor ga = Tensor::mul(g, b);
+    Tensor gb = Tensor::mul(g, a);
+    *c.grad_inputs[0] = BackwardContext::reduce_to(ga, a.shape());
+    *c.grad_inputs[1] = BackwardContext::reduce_to(gb, b.shape());
 }
 
 static void mul_ref(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out, const void*) {

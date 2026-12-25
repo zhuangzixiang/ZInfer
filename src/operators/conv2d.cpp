@@ -3,7 +3,12 @@
 #include "shared.hpp"
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
+#if defined(ZNN_CUDA)
+#include "backends/cuda/cuda_backend.hpp"
+#endif
 #include <cmath>
+#include <cstdlib>
+#include <string>
 
 namespace znn {
 
@@ -91,11 +96,24 @@ static void conv2d_grad(BackwardContext& c) {
     const Tensor& g = *c.grad_outputs[0];
     Tensor& dx = *c.grad_inputs[0];
     Tensor& dw = *c.grad_inputs[1];
-    // 可选 bias 梯度 = 对 {N,HO,WO} 全约(公共 API 在 grad 上下文走组合,
-    // 直达此处的仅为防御路径); 融合激活不可微, 公共入口已保证不进入
-    if (c.saved_inputs.size() > 2) {
-        *c.grad_inputs[2] = Tensor::sum(Tensor::sum(Tensor::sum(g, 0, true), 3, true), 2, true)
-                                .reshape(Shape{w.size(0)});
+    // 可选 bias 梯度 = 对 {N,HO,WO} 全约。 训练时 bias 直接作为 conv 的
+    // 第三输入(见 Tensor::conv2d), 所以这里必须也覆盖 bias; CUDA 走融合
+    // reduction, 避免每次三个 sum kernel。
+    if (c.saved_inputs.size() > 2 && c.grad_inputs.size() > 2 &&
+        c.grad_inputs[2]) {
+#if defined(ZNN_CUDA)
+        if (g.device() == Device::CUDA) {
+            // reshape [1,C,1,1] -> [C] must be a zero-copy view in backward;
+            // otherwise every bias conv adds a materialized Reshape node.
+            Tensor db = cuda_backend::reduce_bias_cuda(g);
+            const bool was = Runtime::grad_enabled();
+            Runtime::set_grad_enabled(false);
+            *c.grad_inputs[2] = db.reshape(Shape{w.size(0)});
+            Runtime::set_grad_enabled(was);
+        } else
+#endif
+            *c.grad_inputs[2] = Tensor::sum(Tensor::sum(Tensor::sum(g, 0, true), 3, true), 2, true)
+                                    .reshape(Shape{w.size(0)});
     }
     const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t O = w.size(0), KH = w.size(2), KW = w.size(3);
@@ -183,11 +201,17 @@ Tensor Tensor::conv2d(const Tensor& x, const Tensor& w, const Conv2dOptions& opt
                                         Span<const Tensor*>(ins, 2), &options);
 }
 
-// bias + 尾部激活重载: 推理上下文直发融合算子(内核内加偏置再激活, 全后端);
-// 训练上下文退化为 conv→add→激活 的组合形式, 反传走既有算子梯度。
+// bias + 尾部激活重载: 推理上下文直发融合算子(内核内加偏置再激活, 全后端)。
+// 训练上下文在无激活时直接把 bias 作为 conv 第三输入(Autograd 支持 bias
+// 梯度, 省掉每层一个 Add 节点); 有激活时仍需退化以便激活反传。
 Tensor Tensor::conv2d(const Tensor& x, const Tensor& w, const Tensor& b,
                       const Conv2dOptions& options) {
-    if (!Runtime::grad_enabled()) {
+    static const bool fused_bias = [] {
+        const char* v = std::getenv("ZNN_CONV_BIAS_FUSED");
+        return !v || std::string(v) != "0";
+    }();
+    if (!Runtime::grad_enabled() ||
+        (fused_bias && options.activation == ConvActivation::None)) {
         const Tensor* ins[3] = {&x, &w, &b};
         return OpDispatcher::instance().run(&g_conv2d_operator,
                                             Span<const Tensor*>(ins, 3), &options);

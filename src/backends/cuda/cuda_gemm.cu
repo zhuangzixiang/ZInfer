@@ -257,6 +257,23 @@ bool gemm_cuda_at(const float* A, int lda, const float* B, int ldb,
         == CUBLAS_STATUS_SUCCESS;
 }
 
+bool gemm_batched_at(const float* A, int lda, long long sa,
+                     const float* B, int ldb, long long sb,
+                     float* C, int ldc, long long sc,
+                     int M, int N, int K, int batch) {
+    if (!dynlib::available_cublas() || batch <= 0) return false;
+    ensure_training_gemm_stream();
+    if (!dynlib::cublas_sgemm_batched) return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    // C_row = A^T * B; column-major C^T = B^T * A.  sa can be 0 so all
+    // batches share the same 1x1 weight matrix.
+    return dynlib::cublas_sgemm_batched(
+               dynlib::cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T,
+               N, M, K, &alpha, B, ldb, sb, A, lda, sa, &beta, C, ldc, sc,
+               batch)
+        == CUBLAS_STATUS_SUCCESS;
+}
+
 bool gemm_cuda_bt(const float* A, int lda, const float* B, int ldb,
                   float* C, int ldc, int M, int N, int K, bool accumulate) {
     if (!dynlib::available_cublas()) return false;
