@@ -31,6 +31,7 @@ extern const Operator g_transpose_operator;
 extern const Operator g_reshape_operator;
 extern const Operator g_permute_operator, g_slice_operator;
 extern const Operator g_layer_norm_operator, g_batch_norm2d_operator;
+extern const Operator g_simple_gate_operator;
 
 // OpDispatcher 首次使用时读取的算子清单, 以 nullptr 结尾
 const Operator* g_operator_list[] = {
@@ -75,6 +76,7 @@ const Operator* g_operator_list[] = {
     &g_slice_operator,
     &g_layer_norm_operator,
     &g_batch_norm2d_operator,
+    &g_simple_gate_operator,
     nullptr,
 };
 

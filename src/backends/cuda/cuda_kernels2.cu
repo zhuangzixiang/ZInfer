@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace znn {
 
@@ -1236,6 +1237,36 @@ __global__ void down_2x2_col2im_k(const float* col, float* dx,
 
 
 
+// Dense 3x3 stride1 pad1 dX: gather the nine dcol entries for each input
+// element, equivalent to col2im after W^T * G.
+__global__ void col2im3x3_k(const float* col, float* dx,
+                            int N, int C, int H, int W) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)N * C * H * W;
+    if (i >= total) return;
+    const int w = int(i % W);
+    const int64_t t0 = i / W;
+    const int h = int(t0 % H);
+    const int64_t t1 = t0 / H;
+    const int c = int(t1 % C);
+    const int n = int(t1 / C);
+    const int spatial = H * W;
+    const int64_t base = (int64_t(n) * C + c) * 9;
+    float s = 0.f;
+    #pragma unroll
+    for (int ki = 0; ki < 3; ++ki) {
+        const int ho = h + 1 - ki;
+        if (ho < 0 || ho >= H) continue;
+        #pragma unroll
+        for (int kj = 0; kj < 3; ++kj) {
+            const int wo = w + 1 - kj;
+            if (wo < 0 || wo >= W) continue;
+            s += col[(base + ki * 3 + kj) * spatial + ho * W + wo];
+        }
+    }
+    dx[i] = s;
+}
+
 __global__ void depthwise3x3_dx_k(const float* g, const float* w, float* dx,
                                   int N, int C, int H, int W) {
     const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
@@ -1359,6 +1390,39 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
         znn::cuda_backend::free(col);
         // cuBLAS unavailable: fall through to the generic kernels.
     }
+    // Dense 3x3 (NAFNet intro/ending).  The generic direct dW/dX kernels are
+    // extremely slow for C=3/32 at 256x256; im2col + GEMM + col2im is the
+    // standard wgrad/dgrad path.  The large col buffer is reused for dW and
+    // then dX, so only one allocation is needed.
+    if (fast_env && G == 1 && KH == 3 && KW == 3 && sh == 1 && sw == 1 &&
+        ph == 1 && pw == 1 && dh == 1 && dw_ == 1 &&
+        HO == H && WO == W) {
+        const int spatial = H * W;
+        const int CK = C * 9;
+        float* col = static_cast<float*>(
+            znn::cuda_backend::alloc(size_t(N) * CK * spatial * sizeof(float)));
+        bool ok = true;
+        im2col_k<<<unsigned((int64_t(N) * C * spatial + kBlock - 1) / kBlock), kBlock,
+                   0, znn::cuda_backend::stream()>>>(
+            x, col, N, C, H, W, HO, WO, KH, KW, sh, sw, ph, pw, dh, dw_);
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_bt(g + int64_t(n) * O * spatial, spatial,
+                              col + int64_t(n) * CK * spatial, spatial,
+                              dw, CK, O, CK, spatial, n > 0);
+        }
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_at(w, CK,
+                              g + int64_t(n) * O * spatial, spatial,
+                              col + int64_t(n) * CK * spatial, spatial,
+                              CK, spatial, O);
+        }
+        if (ok)
+            col2im3x3_k<<<unsigned((int64_t(N) * C * spatial + kBlock - 1) / kBlock),
+                          kBlock, 0, znn::cuda_backend::stream()>>>(
+                col, dx, N, C, H, W);
+        znn::cuda_backend::free(col);
+        if (ok) return;
+    }
     // 1x1 dense conv is a GEMM.  The direct dw/dx kernels below are correct
     // but many-times slower than cuBLAS, and NAFNet training is dominated by
     // these 1x1 gradients.  Use cuBLAS for the common training shape; fall
@@ -1459,6 +1523,58 @@ void mul_grad_channel_cuda(const float* g, const float* a, const float* b,
     mul_grad_channel_k<<<unsigned(N * C), 256, 0,
                          znn::cuda_backend::stream()>>>(
         g, a, b, ga, gb, N, C, HW, per_batch);
+}
+
+__global__ void simple_gate_fwd_k(const float* x, float* y,
+                                  int N, int C, int HW) {
+    const int64_t total = (int64_t)N * C * HW;
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int hw = int(i % HW);
+    const int64_t t = i / HW;
+    const int c = int(t % C);
+    const int n = int(t / C);
+    const int C2 = C * 2;
+    y[i] = x[((int64_t(n) * C2 + c) * HW) + hw] *
+           x[((int64_t(n) * C2 + C + c) * HW) + hw];
+}
+
+__global__ void simple_gate_bwd_k(const float* g, const float* x, float* dx,
+                                  int N, int C, int HW) {
+    const int64_t total = (int64_t)N * C * HW;
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int hw = int(i % HW);
+    const int64_t t = i / HW;
+    const int c = int(t % C);
+    const int n = int(t / C);
+    const int64_t x1 = ((int64_t(n) * (C * 2) + c) * HW) + hw;
+    const int64_t x2 = ((int64_t(n) * (C * 2) + C + c) * HW) + hw;
+    const float gv = g[i];
+    dx[x1] = gv * x[x2];
+    dx[x2] = gv * x[x1];
+}
+
+void simple_gate_cuda(KernelContext&, Span<const Tensor*> in,
+                      Span<Tensor*> out, const void*) {
+    const Tensor& x = *in[0];
+    const int N = int(x.size(0));
+    const int C = int(x.size(1) / 2);
+    const int HW = int(x.size(2) * x.size(3));
+    const int64_t total = (int64_t)N * C * HW;
+    Tensor& y = *out[0];
+    simple_gate_fwd_k<<<(int)((total + 255) / 256), 256, 0,
+                        znn::cuda_backend::stream()>>>(
+        dptr_const(x), dptr(y), N, C, HW);
+}
+
+void simple_gate_bwd_cuda(const float* g, const float* x, float* dx,
+                          int N, int C, int H, int W) {
+    const int HW = H * W;
+    const int64_t total = (int64_t)N * (C / 2) * HW;
+    simple_gate_bwd_k<<<(int)((total + 255) / 256), 256, 0,
+                        znn::cuda_backend::stream()>>>(
+        g, x, dx, N, C / 2, HW);
 }
 
 __global__ void reduce_bias_k(const float* g, float* out, int N, int C, int HW) {

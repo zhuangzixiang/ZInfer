@@ -74,6 +74,28 @@ static bool check_bias_add() {
     return dx < 1e-4f && db < 1e-4f;
 }
 
+static bool check_simple_gate(int N, int C, int H, int W, unsigned seed) {
+    Tensor x = Tensor::randn({N, C, H, W}, seed);
+    Tensor g = Tensor::randn({N, C / 2, H, W}, seed + 1);
+    Tensor xc = x.clone(), gc = g.clone();
+    xc.requires_grad(true);
+    Tensor yc = Tensor::simple_gate(xc);
+    Tensor lc = Tensor::sum(Tensor::mul(yc, gc).flatten(), -1);
+    lc.backward();
+
+    Tensor xg = x.clone().to_device(Device::CUDA);
+    Tensor gg = g.to_device(Device::CUDA);
+    xg.requires_grad(true);
+    Tensor yg = Tensor::simple_gate(xg);
+    Tensor lg = Tensor::sum(Tensor::mul(yg, gg).flatten(), -1);
+    lg.backward();
+
+    const float dx = max_diff(xc.grad(), xg.grad().to_device(Device::CPU));
+    std::printf("simple_gate N=%d C=%d %dx%d  dx_max=%.6g\n",
+                N, C, H, W, dx);
+    return dx < 1e-5f;
+}
+
 static bool check_mul_channel(int N, int C, int H, int W, bool per_batch,
                               bool channel_first, unsigned seed) {
     Tensor x = Tensor::randn({N, C, H, W}, seed);
@@ -246,6 +268,8 @@ int main() {
         ok = check_1x1(2, 16, 8, 8, 12, 100) && ok;
         ok = check_1x1(4, 64, 16, 16, 64, 200) && ok;
         ok = check_bias_add() && ok;
+        ok = check_simple_gate(2, 16, 8, 8, 310) && ok;
+        ok = check_simple_gate(4, 64, 16, 16, 315) && ok;
         ok = check_mul_channel(2, 8, 8, 8, false, false, 320) && ok;
         ok = check_mul_channel(2, 8, 8, 8, true, false, 325) && ok;
         ok = check_mul_channel(2, 8, 8, 8, false, true, 330) && ok;

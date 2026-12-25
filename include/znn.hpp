@@ -173,6 +173,9 @@ public:
     static Tensor layer_norm_silu(const Tensor& x, const Tensor& w, const Tensor& b,
                                   double eps, int64_t dim = -1);
 
+    // NAFNet SimpleGate: x[:, :C/2] * x[:, C/2:] (NCHW, even C).
+    static Tensor simple_gate(const Tensor& x);
+
     // 同设备同形同型原位拷入(不重分配; 图重放前更新输入地址的内容)
     void copy_from(const Tensor& src);
 

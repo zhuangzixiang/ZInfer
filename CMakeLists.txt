@@ -65,6 +65,7 @@ set(ZNN_OPERATORS
     src/cpu_memory.cpp
     src/cpu_layout.cpp
     src/operators/batch_norm2d.cpp
+    src/operators/simple_gate.cpp
     src/operators/attention.cpp
     src/operators/embedding.cpp
     src/operators/cross_entropy.cpp

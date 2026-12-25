@@ -110,6 +110,9 @@ Tensor reduce_bias_cuda(const Tensor& g);
 void mul_grad_channel_cuda(const float* g, const float* a, const float* b,
                            float* ga, float* gb,
                            int N, int C, int H, int W, bool per_batch);
+void simple_gate_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+void simple_gate_bwd_cuda(const float* g, const float* x, float* dx,
+                          int N, int C, int H, int W);
 #endif
 
 // ---- 共享 GEMM 原语(cuBLAS 委托, 实现: cuda_gemm.cu) ----
