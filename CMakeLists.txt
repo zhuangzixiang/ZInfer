@@ -283,6 +283,10 @@ if(ZNN_BUILD_TESTS)
     target_link_libraries(upsample_gradient_test PRIVATE znn)
     add_test(NAME upsample_gradient COMMAND upsample_gradient_test)
 
+    add_executable(opt_grad_test tests/opt_grad_test.cpp)
+    target_link_libraries(opt_grad_test PRIVATE znn)
+    add_test(NAME opt_grad COMMAND opt_grad_test)
+
     add_executable(znn_bench tests/bench.cpp)
     target_link_libraries(znn_bench PRIVATE znn)
 
