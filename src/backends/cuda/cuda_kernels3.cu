@@ -319,6 +319,109 @@ __global__ void layer_norm_spatial_k(const float* x,const float* w,const float* 
     const float mean=s/m.D,inv=rsqrtf(fmaxf(q/m.D-mean*mean,0.f)+eps);
     if(gi<groups)for(long long d=part;d<m.D;d+=8)y[base+d*m.inner]=(x[base+d*m.inner]-mean)*inv*w[d]+b[d];
 }
+// ---- fused channel-wise (NCHW dim=1) LayerNorm backward ----
+// NAFNet's 24 LayerNorm gradients are currently a 15-op chain in the generic
+// rule.  The model uses contiguous NCHW with normalized dim=1, so one
+// per-pixel kernel can compute dx and a second per-channel kernel can reduce
+// dgamma/dbeta.  mean/inv are passed through a small workspace and saved
+// instead of recomputing the whole chain.
+__device__ __forceinline__ float ln_block_sum(float v, float* sh) {
+    const int tid = threadIdx.x;
+    sh[tid] = v;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        __syncthreads();
+    }
+    const float r = sh[0];
+    __syncthreads();
+    return r;
+}
+
+__global__ void ln_bwd_dx_k(const float* x, const float* w, const float* g,
+                            float* dx, float* stats,
+                            int N, int C, int HW, float eps) {
+    __shared__ float sh[256];
+    const int p = blockIdx.x;
+    const int n = p / HW;
+    const int hw = p - n * HW;
+    const size_t base = size_t(n) * C * HW + hw;
+    const float* xp = x + base;
+    const float* gp = g + base;
+    float* dxp = dx + base;
+    const int tid = threadIdx.x;
+
+    float s = 0.f;
+    for (int c = tid; c < C; c += blockDim.x) s += xp[size_t(c) * HW];
+    const float mean = ln_block_sum(s, sh) / float(C);
+    s = 0.f;
+    for (int c = tid; c < C; c += blockDim.x) {
+        const float d = xp[size_t(c) * HW] - mean;
+        s += d * d;
+    }
+    const float var = ln_block_sum(s, sh) / float(C);
+    const float inv = rsqrtf(fmaxf(var, 0.f) + eps);
+    if (tid == 0) {
+        stats[size_t(p) * 2] = mean;
+        stats[size_t(p) * 2 + 1] = inv;
+    }
+
+    float sg = 0.f, sgx = 0.f;
+    for (int c = tid; c < C; c += blockDim.x) {
+        const float xh = (xp[size_t(c) * HW] - mean) * inv;
+        const float gg = gp[size_t(c) * HW] * w[c];
+        sg += gg;
+        sgx += gg * xh;
+    }
+    const float m2 = ln_block_sum(sg, sh) / float(C);
+    const float m1 = ln_block_sum(sgx, sh) / float(C);
+    for (int c = tid; c < C; c += blockDim.x) {
+        const float xh = (xp[size_t(c) * HW] - mean) * inv;
+        const float gg = gp[size_t(c) * HW] * w[c];
+        dxp[size_t(c) * HW] = inv * (gg - m2 - xh * m1);
+    }
+}
+
+__global__ void ln_bwd_dg_k(const float* x, const float* g, const float* stats,
+                            float* dgamma, float* dbeta,
+                            int N, int C, int HW) {
+    __shared__ float sh[256];
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    float s1 = 0.f, s2 = 0.f;
+    for (int p = tid; p < N * HW; p += blockDim.x) {
+        const int n = p / HW;
+        const int hw = p - n * HW;
+        const size_t idx = (size_t(n) * C + c) * HW + hw;
+        const float xh = (x[idx] - stats[size_t(p) * 2]) * stats[size_t(p) * 2 + 1];
+        const float gv = g[idx];
+        s1 += gv * xh;
+        s2 += gv;
+    }
+    s1 = ln_block_sum(s1, sh);
+    s2 = ln_block_sum(s2, sh);
+    if (tid == 0) {
+        dgamma[c] = s1;
+        dbeta[c] = s2;
+    }
+}
+
+void layer_norm_bwd_cuda(const Tensor& x, const Tensor& w, const Tensor& g,
+                         Tensor& dx, Tensor& dgamma, Tensor& dbeta, Tensor& stats,
+                         float eps) {
+    const int N = int(x.size(0)), C = int(x.size(1));
+    const int H = int(x.size(2)), W = int(x.size(3));
+    const int HW = H * W;
+    int block = 32;
+    while (block < C && block < 256) block <<= 1;
+    ln_bwd_dx_k<<<static_cast<unsigned>(N * HW), block, 0, znn::cuda_backend::stream()>>>(
+        dptr_const(x), dptr_const(w), dptr_const(g), dptr(dx), dptr(stats),
+        N, C, HW, eps);
+    ln_bwd_dg_k<<<static_cast<unsigned>(C), 256, 0, znn::cuda_backend::stream()>>>(
+        dptr_const(x), dptr_const(g), dptr_const(stats), dptr(dgamma), dptr(dbeta),
+        N, C, HW);
+}
+
 void layer_norm_cuda(KernelContext&, Span<const Tensor*> in, Span<Tensor*> out,
                      const void* options) {
     // options = LayerNormOptions{double eps; int64_t dim}(此前仅 double eps,

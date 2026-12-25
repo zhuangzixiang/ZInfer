@@ -1188,6 +1188,100 @@ __global__ void conv2d_dx_k(const float* g, const float* w, float* dx,
     dx[i] = acc;
 }
 
+// Depthwise 3x3, stride 1, pad 1 (NAFNet's depthwise branch).  The generic
+// kernels below are correct but re-read each x/g element nine times and do
+// not give the compiler a depthwise-specific loop.  One thread per input
+// element for dx, and one block per channel for dw.
+// NAFNet downsample: dense 2x2 stride 2, pad 0.  dW and dX are 4-offset
+// im2col GEMMs; the input-to-output map is one-to-one, so col2im is a direct
+// scatter (no atomics).  A single temp buffer is reused for dW then dX.
+__global__ void down_2x2_col2im_k(const float* col, float* dx,
+                                  int N, int C, int H, int W, int HO, int WO) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)N * C * H * W;
+    if (i >= total) return;
+    const int w = i % W;
+    const int64_t t0 = i / W;
+    const int h = t0 % H;
+    const int64_t t1 = t0 / H;
+    const int c = t1 % C;
+    const int n = t1 / C;
+    const int ho = h >> 1, wo = w >> 1;
+    const int ki = h & 1, kj = w & 1;
+    const int ck = c * 4 + ki * 2 + kj;
+    dx[i] = col[(size_t(n) * (C * 4) + ck) * (HO * WO) + ho * WO + wo];
+}
+
+__global__ void depthwise3x3_dx_k(const float* g, const float* w, float* dx,
+                                  int N, int C, int H, int W) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)N * C * H * W;
+    if (i >= total) return;
+    const int xj = i % W;
+    const int64_t t0 = i / W;
+    const int h = t0 % H;
+    const int64_t t1 = t0 / H;
+    const int c = t1 % C;
+    const int n = t1 / C;
+    const float* gp = g + ((size_t(n) * C + c) * H) * W;
+    const float* wp = w + size_t(c) * 9;
+    float acc = 0.f;
+    #pragma unroll
+    for (int ki = 0; ki < 3; ++ki) {
+        const int ii = h + 1 - ki;
+        if (ii < 0 || ii >= H) continue;
+        #pragma unroll
+        for (int kj = 0; kj < 3; ++kj) {
+            const int jj = xj + 1 - kj;
+            if (jj < 0 || jj >= W) continue;
+            acc += gp[size_t(ii) * W + jj] * wp[ki * 3 + kj];
+        }
+    }
+    dx[i] = acc;
+}
+
+__global__ void depthwise3x3_dw_k(const float* x, const float* g, float* dw,
+                                  int N, int C, int H, int W) {
+    __shared__ float sh[9][256];
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    float s[9] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int HW = H * W;
+    const int64_t total = (int64_t)N * HW;
+    for (int64_t p = tid; p < total; p += blockDim.x) {
+        const int n = int(p / HW);
+        const int hw = int(p - int64_t(n) * HW);
+        const int h = hw / W;
+        const int w = hw - h * W;
+        const float gv = g[(size_t(n) * C + c) * HW + hw];
+        const float* xp = x + (size_t(n) * C + c) * HW;
+        #pragma unroll
+        for (int ki = 0; ki < 3; ++ki) {
+            const int ii = h + ki - 1;
+            if (ii < 0 || ii >= H) continue;
+            #pragma unroll
+            for (int kj = 0; kj < 3; ++kj) {
+                const int jj = w + kj - 1;
+                if (jj < 0 || jj >= W) continue;
+                s[ki * 3 + kj] += gv * xp[ii * W + jj];
+            }
+        }
+    }
+    for (int k = 0; k < 9; ++k) sh[k][tid] = s[k];
+    __syncthreads();
+    for (int k = 0; k < 9; ++k) {
+        float* r = sh[k];
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (tid < off) r[tid] += r[tid + off];
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        float* out = dw + size_t(c) * 9;
+        for (int k = 0; k < 9; ++k) out[k] = sh[k][0];
+    }
+}
+
 void conv2d_grad_cuda(const float* x, const float* w, const float* g,
                       float* dx, float* dw,
                       int N, int C, int H, int W, int O,
@@ -1197,6 +1291,50 @@ void conv2d_grad_cuda(const float* x, const float* w, const float* g,
         const char *v = std::getenv("ZNN_CONV_GRAD_FAST");
         return !v || std::string(v) != "0";
     }();
+    // NAFNet's depthwise branch: groups=C=O, 3x3, stride 1, pad 1, dilation 1.
+    if (fast_env && G == C && O == C && KH == 3 && KW == 3 &&
+        sh == 1 && sw == 1 && ph == 1 && pw == 1 && dh == 1 && dw_ == 1) {
+        const int64_t total = (int64_t)N * C * H * W;
+        depthwise3x3_dx_k<<<(int)((total + 255) / 256), 256, 0, znn::cuda_backend::stream()>>>(
+            g, w, dx, N, C, H, W);
+        depthwise3x3_dw_k<<<(unsigned)C, 256, 0, znn::cuda_backend::stream()>>>(
+            x, g, dw, N, C, H, W);
+        return;
+    }
+    // NAFNet downsample: dense 2x2 stride 2, pad 0.  Use im2col + GEMM for
+    // both dW and dX; the generic direct kernels are much slower here.
+    if (fast_env && G == 1 && KH == 2 && KW == 2 && sh == 2 && sw == 2 &&
+        ph == 0 && pw == 0 && dh == 1 && dw_ == 1 &&
+        HO * 2 == H && WO * 2 == W) {
+        const int spatial = HO * WO;
+        const int CK = C * 4;
+        const size_t bytes = size_t(N) * CK * spatial * sizeof(float);
+        float* col = static_cast<float*>(znn::cuda_backend::alloc(bytes));
+        bool ok = true;
+        im2col_k<<<unsigned((int64_t(N) * C * spatial + kBlock - 1) / kBlock), kBlock,
+                   0, znn::cuda_backend::stream()>>>(
+            x, col, N, C, H, W, HO, WO, KH, KW, sh, sw, ph, pw, dh, dw_);
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_bt(g + int64_t(n) * O * spatial, spatial,
+                              col + int64_t(n) * CK * spatial, spatial,
+                              dw, CK, O, CK, spatial, n > 0);
+        }
+        for (int n = 0; n < N && ok; ++n) {
+            ok = gemm_cuda_at(w, CK,
+                              g + int64_t(n) * O * spatial, spatial,
+                              col + int64_t(n) * CK * spatial, spatial,
+                              CK, spatial, O);
+        }
+        if (ok) {
+            down_2x2_col2im_k<<<unsigned((int64_t(N) * C * H * W + kBlock - 1) / kBlock),
+                                kBlock, 0, znn::cuda_backend::stream()>>>(
+                col, dx, N, C, H, W, HO, WO);
+            znn::cuda_backend::free(col);
+            return;
+        }
+        znn::cuda_backend::free(col);
+        // cuBLAS unavailable: fall through to the generic kernels.
+    }
     // 1x1 dense conv is a GEMM.  The direct dw/dx kernels below are correct
     // but many-times slower than cuBLAS, and NAFNet training is dominated by
     // these 1x1 gradients.  Use cuBLAS for the common training shape; fall

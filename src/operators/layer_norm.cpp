@@ -5,9 +5,14 @@
 #include "op_dispatcher.hpp"
 #include "backend_slots.hpp"
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include "cpu_layout.hpp"
 #include "cpu_parallel.hpp"
 #include <Eigen/Dense>
+#if defined(ZNN_CUDA)
+#include "backends/cuda/cuda_backend.hpp"
+#endif
 
 namespace znn {
 
@@ -158,6 +163,30 @@ static void layer_norm_grad(BackwardContext& c) {
     const int64_t rank = x.dim_count();
     const int64_t dim = a->dim < 0 ? rank - 1 : a->dim;
     const Device dev = x.device();
+
+#if defined(ZNN_CUDA)
+    // NAFNet's channel-wise LN is contiguous NCHW with dim=1.  The generic
+    // rule below expands to ~15 small ops (mean/sub/mul/sum/reshape/...)
+    // around each of the 24 LayerNorms; one fused pair avoids that chain.
+    static const bool ln_fast = [] {
+        const char* v = std::getenv("ZNN_LN_GRAD_FAST");
+        return !v || std::string(v) != "0";
+    }();
+    if (ln_fast && dev == Device::CUDA && rank == 4 && dim == 1 &&
+        x.dtype() == DType::F32 && x.is_contiguous() && g.is_contiguous() &&
+        w.is_contiguous()) {
+        const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+        Tensor dx = Tensor::empty(x.shape(), DType::F32, Device::CUDA);
+        Tensor dg = Tensor::empty(Shape{C}, DType::F32, Device::CUDA);
+        Tensor db = Tensor::empty(Shape{C}, DType::F32, Device::CUDA);
+        Tensor stats = Tensor::empty(Shape{N * H * W * 2}, DType::F32, Device::CUDA);
+        cuda_backend::layer_norm_bwd_cuda(x, w, g, dx, dg, db, stats, float(a->eps));
+        *c.grad_inputs[0] = dx;
+        *c.grad_inputs[1] = dg;
+        *c.grad_inputs[2] = db;
+        return;
+    }
+#endif
 
     Tensor mu = Tensor::mean(x, dim, true);                     // [..,1,..]
     Tensor xc = Tensor::sub(x, mu);

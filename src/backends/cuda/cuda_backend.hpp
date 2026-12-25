@@ -85,6 +85,11 @@ void stack_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*)
 void arange_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void randn_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void layer_norm_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
+// Fused NCHW channel-wise (dim=1) LayerNorm backward.  Only called for
+// contiguous 4D F32 tensors; all other cases use the generic composition.
+void layer_norm_bwd_cuda(const Tensor& x, const Tensor& w, const Tensor& g,
+                         Tensor& dx, Tensor& dgamma, Tensor& dbeta, Tensor& stats,
+                         float eps);
 void batch_norm2d_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void linear_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
 void attention_cuda(KernelContext&, Span<const Tensor*>, Span<Tensor*>, const void*);
